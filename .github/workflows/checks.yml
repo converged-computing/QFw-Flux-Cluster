@@ -21,7 +21,8 @@ jobs:
       - name: bash -n syntax check on all shell entry points
         run: |
           set -e
-          for f in do_*.sh docker-entrypoint.sh tools/* test_scripts/*.sh; do
+          # tools/qfw-site-services is python; py_compile covers it below
+          for f in do_*.sh docker-entrypoint.sh tools/*.sh test_scripts/*.sh; do
             echo "checking $f"
             bash -n "$f"
           done

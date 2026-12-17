@@ -37,7 +37,8 @@ if grep -q '^\[queues.qfw-services\]' "${flux_config}"; then
 	exit 1
 fi
 
-# every device is job-scoped: nothing persistent, no site credentials
+# no device is pinned to a host, no site credentials; fake-iqm is the one
+# external-queue device (scout pairs), the rest are job-scoped
 python3 - "${qfw_config}" "${generator}" <<'PY'
 import re
 import sys
@@ -47,13 +48,18 @@ with open(sys.argv[1], "rb") as fh:
     qfw = tomllib.load(fh)["qfw"]
 assert "directory" not in qfw, "no site services by default"
 for sid, spec in qfw["qpm"].items():
-    assert spec.get("scope") == "job" and "host" not in spec, (sid, spec)
+    assert "host" not in spec, (sid, spec)
+    if sid == "fake-iqm":
+        assert spec.get("scope") == "site", (sid, spec)
+        assert spec.get("queue") == "external", (sid, spec)
+    else:
+        assert spec.get("scope") == "job" and "queue" not in spec, (sid, spec)
 assert qfw["launch-agent"].endswith("/flux-launch-agent"), qfw["launch-agent"]
 with open(sys.argv[2]) as fh:
     defaults = re.search(r"DEFAULT_QPUS = \[(.*?)\]", fh.read(), re.S).group(1)
 devices = {item.split("=")[0] for item in re.findall(r'"([^"]+)"', defaults)}
 assert devices == set(qfw["qpm"]), (devices, set(qfw["qpm"]))
-print("devices and [qfw.qpm] tables agree; all job-scoped")
+print("devices and [qfw.qpm] tables agree; no host pins, no credentials")
 PY
 
 # the scheduling key comes from the generator, loaded through scheduling.toml

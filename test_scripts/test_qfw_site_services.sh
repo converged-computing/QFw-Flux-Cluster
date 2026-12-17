@@ -66,8 +66,8 @@ if "${command}" --dry-run status --target missing >/dev/null 2>&1; then
 fi
 export QFW_FLUX_CONFIG="${script_dir}/flux/conf.d/qfw.toml"
 
-# every scheduled device has a [qfw.qpm] table, all job-scoped, and no site
-# credentials exist anywhere in the image
+# every scheduled device has a [qfw.qpm] table, none needs a site service
+# (job-scoped or external queue), and no site credentials exist in the image
 python3 - "${script_dir}" <<'PY'
 import re
 import sys
@@ -80,9 +80,11 @@ with open(f"{repo}/flux/generate-scheduling.py") as fh:
     defaults = re.search(r"DEFAULT_QPUS = \[(.*?)\]", fh.read(), re.S).group(1)
 devices = {item.split("=")[0] for item in re.findall(r'"([^"]+)"', defaults)}
 assert set(qfw["qpm"]) == devices, (sorted(qfw["qpm"]), sorted(devices))
-assert all(spec.get("scope") == "job" for spec in qfw["qpm"].values()), qfw["qpm"]
+for sid, spec in qfw["qpm"].items():
+    assert "host" not in spec, (sid, spec)
+    assert spec.get("scope") == "job" or spec.get("queue") == "external", (sid, spec)
 assert "directory" not in qfw, "no site directory service by default"
-print("qfw.toml: every scheduled device is job-scoped; no site services")
+print("qfw.toml: no device needs a site service; no credentials in the image")
 PY
 if grep -q '^COPY.*\(qpu-users.json\|device-access.yaml\)' "${script_dir}/Dockerfile"; then
 	echo "the image must not carry credentials or device-access files" >&2
