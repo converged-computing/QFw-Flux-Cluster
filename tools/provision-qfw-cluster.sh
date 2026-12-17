@@ -6,15 +6,13 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 user_file="${script_dir}/config/qfw-users.conf"
 profile_file="${script_dir}/config/qfw-user-profile.sh"
 site_file="${script_dir}/config/site.yaml"
-nwqsim_runtime_file="${script_dir}/config/nwqsim-site-runtime.yaml"
+# user-space templates: every user (root included) gets a private copy under
+# ~/.qfw, and fills in their own key; the site never holds credentials
 device_file="${script_dir}/config/device-access.yaml"
 credential_file="${script_dir}/config/qpu-users.json"
-account="qfw-test"
 containers=(
-	slurmdbd slurmctld slurmrestd
+	flux-lead
 	c1 c2 c3 c4 c5 c6 c7 c8
-	nwqsim-head nwqsim-worker-1 nwqsim-worker-2
-	iqm-head shim-head fake-iqm-head
 )
 
 die() {
@@ -23,7 +21,6 @@ die() {
 }
 
 for path in "${user_file}" "${profile_file}" "${site_file}" \
-		"${nwqsim_runtime_file}" \
 		"${device_file}" "${credential_file}"; do
 	[[ -r "${path}" ]] || die "required file is not readable: ${path}"
 done
@@ -44,6 +41,16 @@ mapfile -t users < <(
 for container in "${containers[@]}"; do
 	docker inspect "${container}" >/dev/null 2>&1 ||
 		die "container is not available: ${container}"
+
+	docker cp "${device_file}" "${container}:/tmp/qfw-user-device-access.yaml"
+	docker cp "${credential_file}" "${container}:/tmp/qfw-user-qpu-users.json"
+	docker exec -i "${container}" bash -s <<'EOF'
+set -euo pipefail
+install -d -m 0700 /root/.qfw
+for name in device-access.yaml qpu-users.json; do
+	[[ -e "/root/.qfw/${name}" ]] || install -m 0600 "/tmp/qfw-user-${name}" "/root/.qfw/${name}"
+done
+EOF
 
 	for definition in "${users[@]}"; do
 		IFS=: read -r name uid gid home shell <<<"${definition}"
@@ -97,6 +104,12 @@ fi
 install -d -o root -g root -m 0755 /workspace/home
 install -d -o "${uid}" -g "${gid}" -m 0700 "${home}"
 install -d -o "${uid}" -g "${gid}" -m 0700 "${home}/qfw-runs"
+install -d -o "${uid}" -g "${gid}" -m 0700 "${home}/.qfw"
+for name in device-access.yaml qpu-users.json; do
+	if [[ ! -e "${home}/.qfw/${name}" ]]; then
+		install -o "${uid}" -g "${gid}" -m 0600 "/tmp/qfw-user-${name}" "${home}/.qfw/${name}"
+	fi
+done
 EOF
 	done
 
@@ -111,9 +124,6 @@ EOF
 
 	declare -a files=(
 		"${site_file}:/etc/openqse/qfw/site.yaml:0644"
-		"${nwqsim_runtime_file}:/etc/openqse/qfw/nwqsim-site-runtime.yaml:0644"
-		"${device_file}:/etc/openqse/qfw/device/device-access.yaml:0600"
-		"${credential_file}:/etc/openqse/qfw/device/qpu-users.json:0600"
 	)
 	for specification in "${files[@]}"; do
 		IFS=: read -r source destination mode <<<"${specification}"
@@ -128,39 +138,13 @@ destination="$2"
 mode="$3"
 
 install -d -o root -g root -m 0755 /etc/openqse/qfw
-install -d -o root -g root -m 0700 /etc/openqse/qfw/device
 if [[ ! -e "${destination}" ]]; then
 	install -o root -g root -m "${mode}" "${temporary}" "${destination}"
 fi
 rm -f "${temporary}"
 EOF
 	done
-done
-
-if ! docker exec slurmctld sacctmgr --noheader --parsable2 show account \
-		where Name="${account}" format=Account |
-	grep -qx "${account}"; then
-	docker exec slurmctld sacctmgr --immediate add account "${account}" \
-		Description="QFw test users" Organization="openQSE" >/dev/null
-fi
-
-for definition in "${users[@]}"; do
-	IFS=: read -r name _ _ _ _ <<<"${definition}"
-	if ! docker exec slurmctld sacctmgr --noheader --parsable2 \
-			show association where User="${name}" Account="${account}" \
-			format=User,Account |
-		grep -qx "${name}|${account}"; then
-		docker exec slurmctld sacctmgr --immediate add user "${name}" \
-			Account="${account}" DefaultAccount="${account}" >/dev/null
-	fi
-	default_account="$(
-		docker exec slurmctld sacctmgr --noheader --parsable2 show user \
-			where Name="${name}" format=DefaultAccount
-	)"
-	if [[ "${default_account}" != "${account}" ]]; then
-		docker exec slurmctld sacctmgr --immediate modify user \
-			where Name="${name}" set DefaultAccount="${account}" >/dev/null
-	fi
+	docker exec -i "${container}" rm -f /tmp/qfw-user-device-access.yaml /tmp/qfw-user-qpu-users.json
 done
 
 echo "Provisioned ${#users[@]} QFw users in ${#containers[@]} containers."

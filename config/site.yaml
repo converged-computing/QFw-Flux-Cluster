@@ -10,10 +10,11 @@ directory-service:
   connect-timeout-seconds: 300
   connection-file: ${QFW_SHARED_ROOT}/qfw-site-services/directory-service.json
 
-# Provider secrets remain in the root-readable device configuration.
+# Device access and credentials are the user's, under ~/.qfw (QFW_DEVICE_ACCESS_CFG
+# is exported by the login profile); the site keeps none.
 service:
   manifest: ${QFW_PREFIX}/share/qfw/config/services/site-services.yaml
-  device-access-config: /etc/openqse/qfw/device/device-access.yaml
+  device-access-config: ${QFW_DEVICE_ACCESS_CFG}
 
 qpm:
   completion-queues:

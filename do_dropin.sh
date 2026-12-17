@@ -31,10 +31,10 @@ done
 
 if ${DRY_RUN}; then
     echo "Would run:"
-    echo "  docker exec -it slurmctld bash"
+    echo "  docker exec -it flux-lead bash"
     exit 0
 fi
 
 set -xe
 
-docker exec -it slurmctld bash
+docker exec -it flux-lead bash

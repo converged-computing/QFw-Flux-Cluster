@@ -1,7 +1,7 @@
 # Testing the QRMI/QDMI shim (`svc_lib_qpm`)
 
 This describes how to validate the QFw QRMI/QDMI front-end
-(`services/svc_lib_qpm`) in the containerized Slurm cluster. There are two
+(`services/svc_lib_qpm`) in the containerized Flux cluster. There are two
 tiers:
 
 1. **Local smoke:** routing and `qhw` normalization, with no credentials and no
@@ -10,27 +10,27 @@ tiers:
    QRMI against an IQM system, confirming they return the same `qhw` shape.
    Requires IQM credentials.
 
-The test vehicle is `shared-dir/shim-smoke.sbatch`. It needs no Slurm
-allocation and reads no Slurm environment, so both tiers run it directly inside
-`slurmctld`.
+The test vehicle is `shared-dir/shim-smoke.batch`. It needs no Flux allocation
+and reads no Flux environment, so both tiers run it directly inside
+`flux-lead`. `flux batch shim-smoke.batch` also works as an alternative if you
+want the run tracked as a Flux job.
 
 ## Build the cluster
 
 ```bash
-./do_configure.sh --qfw-ref v0.1.0-rc.1 --qfw-slurm-ref v0.1.0-rc.1
+./do_configure.sh --qfw-ref v0.1.0-rc.1
 ./do_build.sh
 ./do_startup.sh
 ```
 
-Omit the two ref options to build from `main`. Along with Slurm and the
-simulators, the image installs QFw at `/opt/openqse/qfw`, and its Python
-environment at `/opt/openqse/qfw-venv`, including the shim's QRMI and QDMI
-dependencies.
+Omit `--qfw-ref` to build from `main`. Along with Flux and the simulators, the
+image installs QFw at `/opt/openqse/qfw`, and its Python environment at
+`/opt/openqse/qfw-venv`, including the shim's QRMI and QDMI dependencies.
 
 ## Which installation the smoke tests
 
 The image sets `QFW_PREFIX` and `QFW_VENV` to those paths, and
-`shim-smoke.sbatch` honours both. So **by default the smoke tests the image
+`shim-smoke.batch` honours both. So **by default the smoke tests the image
 installation**, not a checkout of your own.
 
 To test shim changes that are not in the image yet, build a developer override
@@ -80,15 +80,14 @@ the file the run fails with:
 QFw device access config file was not found: ...
 ```
 
-This file is separate from `/etc/openqse/qfw/device/device-access.yaml`, which
-the cluster's site QPM services read. The smoke runs in-process and does not use
-those services.
+This file is separate from your own `~/.qfw/device-access.yaml`, which the
+QFw services a job starts read. The smoke runs in-process and uses neither.
 
 With the cluster running, test the image installation:
 
 ```bash
-docker exec -w /workspace/qfw-container-base slurmctld \
-  bash shim-smoke.sbatch 2>&1 | tee shared-dir/shim-smoke.out
+docker exec -w /workspace/qfw-container-base flux-lead \
+  bash shim-smoke.batch 2>&1 | tee shared-dir/shim-smoke.out
 ```
 
 or a developer override:
@@ -97,13 +96,23 @@ or a developer override:
 docker exec -w /workspace/qfw-container-base \
   -e QFW_PREFIX=/workspace/qfw-container-base/qfw-install \
   -e QFW_VENV=/workspace/qfw-container-base/qfw-venv \
-  slurmctld bash shim-smoke.sbatch 2>&1 | tee shared-dir/shim-smoke.out
+  flux-lead bash shim-smoke.batch 2>&1 | tee shared-dir/shim-smoke.out
 ```
 
-Submitting the script with `sbatch` also works on a cluster that defines the
-`quantum` partition and `qpu` GRES its `#SBATCH` lines request. Neither tier
-needs an allocation, so running it directly avoids depending on that
-configuration.
+Submitting the script with `flux batch` also works: the `#FLUX:` header lines
+in `shim-smoke.batch` request `--queue=normal` and one node, which every
+compute node in this cluster satisfies. Neither tier needs an allocation, so
+running it directly with `docker exec ... bash` avoids depending on that
+queue existing at all:
+
+```bash
+docker exec -w /workspace/qfw-container-base flux-lead \
+  flux batch shim-smoke.batch
+```
+
+Note the job ID it prints, then read the job's output file (named
+`shim-smoke.<jobid>.out` by the script's own `#FLUX: --output=` directive) from
+`shared-dir` on the host.
 
 Keeping a baseline to diff against is the usual way to check that an upgrade
 changed nothing:
@@ -154,7 +163,7 @@ so to target a different device, change `provider-device-id`.
 docker exec -w /workspace/qfw-container-base \
   -e QFW_QC_URL="https://qccsw.ccs.ornl.gov" \
   -e QFW_API_KEY="<token>" \
-  slurmctld bash shim-smoke.sbatch 2>&1 | tee shared-dir/shim-smoke.out
+  flux-lead bash shim-smoke.batch 2>&1 | tee shared-dir/shim-smoke.out
 ```
 
 Add the `QFW_PREFIX` and `QFW_VENV` options from Tier 1 to test a developer
@@ -174,17 +183,19 @@ match the device's known topology.
 
 ### When the QRMI leg reports unavailable
 
-The shim fills QRMI's IQM endpoint and token variables from the same credentials
-as the QDMI leg, so no Slurm reservation is needed, and this image does not load
-the `spank_qrmi` plugin. If QRMI still fails, the leg prints:
+The shim fills QRMI's IQM endpoint and token variables from the same
+credentials as the QDMI leg, so no Flux allocation is needed, and this image
+does not load a SPANK plugin (SPANK is Slurm-specific and has no Flux
+equivalent). If QRMI still fails, the leg prints:
 
 ```text
 [shim-smoke] live QRMI introspection: unavailable (...) -- needs QRMI resource env (SPANK reservation)
 ```
 
-That wording predates the shim supplying the environment itself. Treat it as a
-QRMI failure and read the exception name in the parentheses. The run still
-passes on the QDMI leg.
+That wording predates the shim supplying the environment itself, and predates
+this cluster dropping Slurm and SPANK entirely. Treat it as a QRMI failure and
+read the exception name in the parentheses. The run still passes on the QDMI
+leg.
 
 ## What to capture
 

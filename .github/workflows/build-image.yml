@@ -1,0 +1,21 @@
+# Manual only: building the image (QFw + flux-sched from source) takes hours,
+# so this does not run on push/pull_request. Trigger it by hand from the
+# Actions tab (or `gh workflow run build-image.yml`) when you need to confirm
+# the real image build still succeeds.
+name: build-image
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: do_configure.sh
+        run: ./do_configure.sh
+
+      - name: do_build.sh
+        run: ./do_build.sh

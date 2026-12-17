@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Forward the IQM endpoint into the SLURM cluster over an SSH tunnel to "hub".
+# Forward the IQM endpoint into the Flux cluster over an SSH tunnel to "hub".
 #
 # hub is the only machine with a route to the IQM system, but it has no tooling
 # on it. That is fine: SSH port forwarding is implemented entirely by sshd, so

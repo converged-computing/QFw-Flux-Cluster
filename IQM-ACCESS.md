@@ -1,10 +1,10 @@
 # Running the containerized cluster against the IQM QPU
 
-How to point this SLURM cluster at the real ORNL IQM 20-qubit system and run the
+How to point this Flux cluster at the real ORNL IQM 20-qubit system and run the
 QRMI/QDMI shim smoke tests against it.
 
-Everything here assumes the cluster already builds and starts — see
-[README.md](README.md) — and that `shared-dir/QFw` is checked out. For the
+Everything here assumes the cluster already builds and starts -- see
+[README.md](README.md) -- and that `shared-dir/QFw` is checked out. For the
 credential-free routing checks that need no hardware at all, see
 [TESTING.md](TESTING.md).
 
@@ -14,7 +14,7 @@ credential-free routing checks that need no hardware at all, see
 |---|---|---|
 | IQM endpoint reachable directly | yes | no |
 | SSH tunnel needed | no | yes |
-| Compose overlays | `docker-compose.iqm.yml` | that **plus** `docker-compose.iqm-tunnel.yml` |
+| Compose overlays | none | `docker-compose.iqm-tunnel.yml` |
 | `url:` in the device-access file | `https://qccsw.ccs.ornl.gov` | `https://qccsw.ccs.ornl.gov:8443` |
 
 Most users are on the ORNL network and can skip [step 3](#3-remote-only-open-the-ssh-tunnel).
@@ -46,60 +46,29 @@ exported in the shell you are working in.
 
 ## 2. Give the token to QFw
 
-Two files, both **gitignored**. Do not put your token anywhere else — in
-particular not in `shared-dir/QFw/services/dev-config/qpu_users.json`, which is
-a tracked file in the QFw repository.
+Credentials are yours, in your home directory inside the cluster, and the
+site holds none. Provisioning gives every user (and root) a private `~/.qfw`
+with two templates, mode 0600:
 
-### The credential file
+- `~/.qfw/device-access.yaml`: which device, which endpoint, and
+  `credential-db: qpu-users.json`, resolved beside it.
+- `~/.qfw/qpu-users.json`: your key, and nobody else's.
+
+`QFW_DEVICE_ACCESS_CFG` is exported for every login as the first path, and a
+job's environment carries it to the QFw services the job starts on its own
+nodes, so nothing needs to cross an ssh boundary and no service reads it on
+your behalf.
+
+Put your token in place as yourself, reading it from the environment so it
+never appears on a command line. As root in `flux-lead`:
 
 ```bash
-python3 -c 'import json,os;json.dump({"users":{"root":{"devices":{"ornl-iqm-20q":{"api_key":os.environ["QFW_API_KEY"]}}}}},open("shared-dir/iqm-creds.json","w"),indent=2)' && chmod 600 shared-dir/iqm-creds.json
+docker exec -e QFW_API_KEY -it flux-lead python3 -c 'import json,os;p=os.path.expanduser("~/.qfw/qpu-users.json");json.dump({"users":{os.environ.get("USER","root"):{"enabled":True,"devices":{"ornl-iqm-20q":{"enabled":True,"api_key":os.environ["QFW_API_KEY"]}}}}},open(p,"w"),indent=2)'
 ```
 
-This reads the token from the environment, so it never appears on a command
-line. `root` is the user the service resolves to inside the container; QFw picks
-it from `QFW_USER`, `SLURM_JOB_USER`, `SLURM_USER`, `USER`, `LOGNAME`, then
-`whoami`.
-
-### The device-access file
-
-```bash
-cp shared-dir/iqm-device-access.yaml.example shared-dir/iqm-device-access.yaml
-```
-
-Edit it if you are remote — the `url:` needs the tunnel port. The example is
-commented with both forms.
-
-Create this file **before** the first `docker compose up`. If the host path is
-missing, Docker creates a *directory* there and the services fail with a
-confusing config-parse error.
-
-### Why a file rather than environment variables
-
-This is the part that surprises people. QFw's PRTE launcher starts the QPM
-service with:
-
-```
-ssh <node> 'export QFW_RUN_ID=...; export QFW_ALLOCATION_MODE=...; export QFW_GROUP_*; ...'
-```
-
-Only those variables cross that boundary. `QFW_QC_URL` and `QFW_API_KEY` passed
-to `docker exec -e` reach a `sbatch` job but **not** a DEFw service launched
-over PRTE. So:
-
-- **the introspection sbatch and anything else running inside the container**
-  read `QFW_DEVICE_ACCESS_CFG`, which `docker-compose.iqm.yml` sets
-- **a long-running service-plane QPM** does not see it, and resolves credentials
-  through the installed site config instead
-
-Set up both and neither case surprises you.
-
-> **Changed on the v0.1 line.** This overlay used to bind-mount the
-> device-access file over the image's baked `services/dev-config/config.yaml`.
-> The image no longer bakes QFw, and `dev-config` is deliberately excluded from
-> the install tree, so that mount is gone and `QFW_DEVICE_ACCESS_CFG` replaces
-> it. The service-plane half, `service.device-access-config` in
-> `$QFW_PREFIX/share/qfw/config/site.yaml`, is **not wired up yet**.
+As a test user, add `--user user-a -e HOME=/workspace/home/user-a` to that
+`docker exec`. Edit `~/.qfw/device-access.yaml` if you are remote: the
+`url:` needs the tunnel port.
 
 Your device-access file must carry a `provider:` key. Device selection now
 matches on provider first, and the old "just use the single configured QPU"
@@ -109,7 +78,7 @@ provider 'iqm'*.
 ## 3. Remote only: open the SSH tunnel
 
 The hub node is the only host with a route to the IQM system. It needs no
-software installed — SSH port forwarding is implemented by `sshd` itself.
+software installed -- SSH port forwarding is implemented by `sshd` itself.
 
 ```bash
 cp iqm-tunnel.env.example iqm-tunnel.env
@@ -131,13 +100,13 @@ Check it any time:
 ./iqm-tunnel.sh --check
 ```
 
-`HTTP 401` means healthy — the endpoint answered and rejected an unauthenticated
+`HTTP 401` means healthy -- the endpoint answered and rejected an unauthenticated
 request. Anything else means the tunnel is down.
 
 If your hub login needs a passcode, the reconnect cannot answer it for you: the
 script will sit at the prompt until you type it, and the tunnel stays down
 meanwhile. **When something hangs or a device session fails to initialize,
-check the tunnel first** — a dead tunnel surfaces deep inside QFw as errors that
+check the tunnel first** -- a dead tunnel surfaces deep inside QFw as errors that
 look like code or device faults.
 
 ## 4. Start the cluster
@@ -154,33 +123,29 @@ look like code or device faults.
 > with `--skip-venv` after changing QFw source: the install tree is a copy, so
 > edits under `shared-dir/QFw` do not take effect until you reinstall.
 
-On the ORNL network:
+On the ORNL network the ordinary `./do_startup.sh` is enough. Remote, add
+the tunnel overlay, which gives every broker the name resolution (the IQM
+client runs inside your job, on whichever compute node it lands on):
 
 ```bash
-docker compose --env-file qfw-install.env -f docker-compose.yml -f docker-compose.iqm.yml up -d
+docker compose --env-file qfw-install.env -f docker-compose.yml -f docker-compose.iqm-tunnel.yml up -d
 ```
 
-Remote, adding the tunnel overlay:
+Confirm your own configuration is what a job will see. You should see your
+`url:`, `provider:` and `credential-db:`:
 
 ```bash
-docker compose --env-file qfw-install.env -f docker-compose.yml -f docker-compose.iqm.yml -f docker-compose.iqm-tunnel.yml up -d
-```
-
-Confirm the config reached a compute node — you should see your `url:`,
-`provider:` and `credential-db:`:
-
-```bash
-docker exec c5 sh -c 'echo "$QFW_DEVICE_ACCESS_CFG"; cat "$QFW_DEVICE_ACCESS_CFG"'
+docker exec -it flux-lead bash -lc 'echo "$QFW_DEVICE_ACCESS_CFG"; cat "$QFW_DEVICE_ACCESS_CFG"'
 ```
 
 Then confirm the endpoint answers and your token works. This is read-only and
 uses no QPU time:
 
 ```bash
-docker exec -e QFW_API_KEY c5 bash -c 'curl -sS -H "Authorization: Bearer $QFW_API_KEY" https://qccsw.ccs.ornl.gov/api/v1/quantum-computers' | python3 -m json.tool
+docker exec -e QFW_API_KEY flux-lead bash -c 'curl -sS -H "Authorization: Bearer $QFW_API_KEY" https://qccsw.ccs.ornl.gov/api/v1/quantum-computers' | python3 -m json.tool
 ```
 
-Remote users: add `:8443` to that URL. The single quotes matter — they let the
+Remote users: add `:8443` to that URL. The single quotes matter -- they let the
 container's shell expand the token so it stays out of your history.
 
 You should get one device, `alias: default`, display name `ORNL 20 qubit`. That
@@ -189,13 +154,25 @@ You should get one device, `alias: default`, display name `ORNL 20 qubit`. That
 ## 5. Introspection smoke (both libraries)
 
 Runs device introspection through QDMI **and** QRMI and checks they agree.
-Read-only — no circuit is submitted.
+Read-only -- no circuit is submitted.
 
 The live section is gated on the environment variables, so pass them here even
 though execution does not use them:
 
 ```bash
-docker exec -e QFW_QC_URL="https://qccsw.ccs.ornl.gov" -e QFW_API_KEY -w /workspace/qfw-container-base slurmctld sbatch shim-smoke.sbatch
+docker exec -e QFW_QC_URL="https://qccsw.ccs.ornl.gov" -e QFW_API_KEY \
+  -w /workspace/qfw-container-base flux-lead \
+  bash shim-smoke.batch 2>&1 | tee shared-dir/shim-smoke.out
+```
+
+Then read `shared-dir/shim-smoke.out` on the host. If you want the run
+tracked as a Flux job instead, submit it with `flux batch` and read its
+output file, named from the script's own `#FLUX: --output=` directive:
+
+```bash
+docker exec -e QFW_QC_URL="https://qccsw.ccs.ornl.gov" -e QFW_API_KEY \
+  -w /workspace/qfw-container-base flux-lead \
+  flux batch shim-smoke.batch
 ```
 
 Note the job id it prints, then read that file:
@@ -219,36 +196,41 @@ instead means the environment variables did not arrive.
 
 ## 6. Execution smoke (a real circuit)
 
-> **Not yet revalidated on the v0.1 line.** The commands below source
-> `setup/qfw_activate`, which no longer exists, and `qfw_shim_smoke.sh` now
-> resolves its QPM through the directory service and requires a reservation id
-> and a site service manifest. Replacing `qfw_activate` with
-> `$QFW_PREFIX/bin/qfw-activate` is not sufficient on its own. Treat this
-> section as stale until the service plane is wired up and re-run.
+> **Not available in this cluster.** The commands this section used to show
+> requested a QPU-tagged Slurm allocation (`salloc -p quantum --gres=qpu:1`)
+> and relied on the `qfw-slurm` gateway to bind that allocation to a QPM
+> reservation before running `qfw_shim_smoke.sh`. That whole layer -- the
+> SPANK plugin, the gateway, and the `--qpu=`/`--gres=qpu:` allocation
+> options -- was Slurm-specific and was removed with Slurm. There is no
+> `qfw-flux` yet, so QPM reservations are not tied to Flux jobs, and there is
+> no direct replacement for this exact recipe.
 >
 > Execution itself is fine, and is exercised today by
 > `examples/measure_shim_execution.py`, which drives the drivers in-process and
-> returns `counts {'1': 10}` through QRMI, QDMI and the native client.
+> returns `counts {'1': 10}` through QRMI, QDMI and the native client. It needs
+> no allocation of any kind:
+>
+> ```bash
+> docker exec -w /workspace/qfw-container-base flux-lead bash -c \
+>   'source "${QFW_PREFIX}/bin/qfw-activate" --venv "${QFW_VENV}" && \
+>    cd "${QFW_SHARE_DIR}/examples" && \
+>    ./measure_shim_execution.py'
+> ```
+>
+> If you need this exercised against the persistent site IQM QPM instead of
+> in-process, start the IQM service with `qfw-site-services start --target iqm`
+> (see [docs/recipes/start-iqm-qpm.md](docs/recipes/start-iqm-qpm.md)) and run
+> the application as a test user with `--service-mode site`, with no
+> allocation. That path resolves credentials through the installed site
+> config (`service.device-access-config` in
+> `$QFW_PREFIX/share/qfw/config/site.yaml`), which is separate from this
+> overlay's `QFW_DEVICE_ACCESS_CFG` and, per the note in
+> [step 2](#why-a-file-rather-than-environment-variables), **not wired up
+> yet**.
 
-Submits a one-qubit circuit — `x q[0]` then measure — through the shim to the
-QPU. No environment variables: this path reads the device-access file.
-
-Start with QRMI, the descriptor's execution owner:
-
-```bash
-docker exec slurmctld salloc -N 1 -p quantum --gres=qpu:1 bash -c 'source /opt/qfw/qhpc/QFw/setup/qfw_activate && cd $QFW_PATH/examples && ./qfw_shim_smoke.sh --lib qrmi --call async_run --shots 10 --circuit-run-timeout 600'
-```
-
-Then the same through QDMI:
-
-```bash
-docker exec slurmctld salloc -N 1 -p quantum --gres=qpu:1 bash -c 'source /opt/qfw/qhpc/QFw/setup/qfw_activate && cd $QFW_PATH/examples && ./qfw_shim_smoke.sh --lib qdmi --call async_run --shots 10 --circuit-run-timeout 600'
-```
-
-`--circuit-run-timeout 600` allows for queueing behind other users; the default
-of 100s was written for a mock. `--shots 10` keeps a first run small.
-
-Both should end in `SHIM REMOTE QPM SMOKE: PASS` with `rc: 0` and:
+The rest of this section is retained as historical reference. The old
+`qfw_shim_smoke.sh --lib qrmi` and `--lib qdmi` runs both ended in
+`SHIM REMOTE QPM SMOKE: PASS` with `rc: 0` and:
 
 ```yaml
 result:
@@ -257,48 +239,48 @@ result:
 ```
 
 An X gate on |0⟩ measured as `1`. On hardware expect mostly `1` with the
-occasional `0` from readout error — **all** `0`s would mean something inverted
+occasional `0` from readout error -- **all** `0`s would mean something inverted
 the circuit.
 
-The two records agree on `counts`, `shots`, `num_circuits` and `schema`
-(`qhw-result-v1`). They differ in provider detail by construction: QRMI echoes a
-full `run_request` and carries `calibration.id` and `job.id`, while QDMI reports
-`extensions: {}` and omits both — QDMI runs currently cannot be correlated with
-the IQM-side job.
+The two records agreed on `counts`, `shots`, `num_circuits` and `schema`
+(`qhw-result-v1`). They differed in provider detail by construction: QRMI
+echoes a full `run_request` and carries `calibration.id` and `job.id`, while
+QDMI reports `extensions: {}` and omits both -- QDMI runs cannot be correlated
+with the IQM-side job.
 
 ## Troubleshooting
 
-**`Quantum computer alias 'ornl-iqm-20q' not found`** — `provider-device-id` is
+**`Quantum computer alias 'ornl-iqm-20q' not found`** -- `provider-device-id` is
 missing or wrong in the device-access file, so QFw sent its own device id as the
 IQM alias. Confirm the real alias with the `quantum-computers` query in step 4.
 
-**`IQM dynamic architecture did not report active qubits`** — usually *not* a
+**`IQM dynamic architecture did not report active qubits`** -- usually *not* a
 device problem. QRMI's `target()` returns its key structure with empty values
 when it cannot reach the server, so a connectivity failure surfaces as this.
 Check the tunnel (`./iqm-tunnel.sh --check`) and the `url:` port.
 
-**`failed to open the QDMI device session`** — same family: unreachable endpoint
+**`failed to open the QDMI device session`** -- same family: unreachable endpoint
 or credentials that did not arrive. Verify step 4's two checks in order.
 
-**`live introspection: skipped`** — the introspection sbatch did not receive
+**`live introspection: skipped`** -- the introspection run did not receive
 `QFW_QC_URL`/`QFW_API_KEY`. Confirm the token is exported:
 
 ```bash
-docker exec -e QFW_API_KEY slurmctld bash -c 'echo "${QFW_API_KEY:+reached container (${#QFW_API_KEY} chars)}${QFW_API_KEY:-NOT SET}"'
+docker exec -e QFW_API_KEY flux-lead bash -c 'echo "${QFW_API_KEY:+reached container (${#QFW_API_KEY} chars)}${QFW_API_KEY:-NOT SET}"'
 ```
 
-**Execution fails while introspection passes** — the classic signature of
-credentials reaching `sbatch` but not the service. Re-read
-[step 2](#why-a-file-rather-than-environment-variables).
+**Execution fails while introspection passes** -- the classic signature of
+credentials reaching a `docker exec`/`flux batch` run but not the service.
+Re-read [step 2](#why-a-file-rather-than-environment-variables).
 
-**Errors referencing code you already fixed** — only `svc_lib_qpm`,
+**Errors referencing code you already fixed** -- only `svc_lib_qpm`,
 This class of problem is much reduced on the v0.1 line: the container no longer
 carries its own QFw clone, and `./do_qfw_build.sh` builds the checkout in
 `shared-dir/QFw` directly. What can still drift is the **install tree** against
 the source, because the install is a copy. Compare before theorizing:
 
 ```bash
-docker exec c5 sh -c 'diff /workspace/qfw-container-base/QFw/services/util/iqm_transcode.py \
+docker exec flux-lead sh -c 'diff /workspace/qfw-container-base/QFw/services/util/iqm_transcode.py \
     "$(ls -d /workspace/qfw-container-base/qfw-install/lib*/qfw/services)"/util/iqm_transcode.py'
 ```
 

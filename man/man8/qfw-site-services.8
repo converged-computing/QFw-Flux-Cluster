@@ -1,123 +1,122 @@
-.TH QFW-SITE-SERVICES 8 "September 2026" "QFw Slurm Cluster" "Administration"
+.TH QFW-SITE-SERVICES 8 "September 2026" "QFw Flux Cluster" "Administration"
 .SH NAME
-qfw-site-services \- manage the virtual cluster QFw service plane
+qfw-site-services \- inspect and control the QFw service plane run by Flux
 .SH SYNOPSIS
 .B qfw-site-services
-.RB [ \-\-dry-run ]
 .RB [ \-\-target " " target ]
 .RB [ \-\-json ]
+.RB [ \-\-timeout " " seconds ]
+.RB [ \-\-dry-run ]
 .BR start | status | stop | restart | recover
 .SH DESCRIPTION
+By default this cluster has no site services: every device is job-scoped,
+the job runs the QFw services it needs as the user with the user's own
+credentials, and this command reports "none configured".  A site may opt a
+device into
+.B scope = \(dqsite\(dq
+in
+.IR flux/conf.d/qfw.toml ,
+with a host and a service account; such services run as children of the Flux
+broker on that host.  The
+.B qfw-service
+broker module, loaded on every rank at boot, starts whatever the
+.B [qfw]
+table of the broker configuration
+.RI ( flux/conf.d/qfw.toml )
+assigns to its rank's hostname, supervises it, and stops it when the module
+is unloaded.  The services therefore come up with the cluster.
+.PP
 .B qfw-site-services
-starts and stops the administrator-owned site directory, NWQSim DVM and QPM,
-IQM QPM, shim QPM, and QFw Slurm gateway used by the virtual cluster.
-The command runs on
-.B slurmctld
-as root and invokes the installed QFw service managers on their assigned
-service nodes.
+is the client: it sends the module RPCs
+.RB ( qfw-service.status ,
+.BR start ,
+.BR stop ,
+.BR restart )
+on the rank of each selected service and reports.  It runs as the instance
+owner (root) wherever
+.B FLUX_URI
+reaches the system instance, normally
+.BR flux-lead .
 .SH ACTIONS
 .TP
 .B start
-Start the selected target.  The default
-.B all
-target starts the directory service, NWQSim service, IQM service, shim service,
-and gateway in dependency order.  Partial aggregate startup failure removes only
-components created by that invocation.  A target that is not ready is stopped
-to clean retained runtime state before it is started.  A ready target is left
-running.  Starting a QPM or gateway target requires a ready directory service.
+Ask the module to start the selected services, directory first, and wait
+for each to report ready or failed.  A service that is already ready is
+left alone.  A QPM is not started until the directory service is ready.
 .TP
 .B status
-Check the selected service managers and gateway endpoint, then print a concise
-overall health summary.  An unavailable service is reported as
-.BR DOWN ;
-that health result does not make the status command fail.  The command fails
-only when it cannot complete or interpret a health check.  Machine-readable
-status retains the underlying manager record, including stale-state details,
-for diagnosis.
+Report each selected service:
+.B UP
+(ready),
+.B STARTING
+(starting, or a QPM waiting for the directory), or
+.B DOWN
+(stopped, failed, or died), with the manager's own message on failure.
+The command fails only when a rank cannot be reached.
 .TP
 .B stop
-Stop the selected target.  The default aggregate action stops the gateway,
-shim QPM, IQM QPM, NWQSim QPM and DVM, then the directory service.  A targeted
-directory stop is rejected while the gateway or a managed QPM remains ready.
+Stop the selected services, QPMs before the directory.
 .TP
 .B restart
-Stop and then start the selected target.  A stop failure prevents startup.
+Stop, then start.
 .TP
 .B recover
-Attempt to stop the selected target, tolerate stale or already-stopped state,
-and then start it.
+Stop tolerating failures, then start.
 .SH OPTIONS
 .TP
 .BI \-\-target " target"
-Select
-.BR all ,
+.BR all
+(default),
 .BR directory ,
+or a QPM service id:
 .BR nwqsim ,
-or
-.BR iqm ,
-.BR shim ,
-or
-.BR gateway .
-The default is
-.BR all .
-.TP
-.B \-\-dry-run
-Print the remote commands and dependency order without executing them.
+.BR iqm-ornl-20q ,
+.BR shim-ornl-20q ,
+.BR fake-iqm .
+.B iqm
+and
+.B shim
+are accepted as short forms.
 .TP
 .B \-\-json
-For the
-.B status
-action, emit one machine-readable status document containing the overall
-health, per-service health, and detailed manager records.
-.SH ENVIRONMENT
-The command accepts administrator overrides through
-.BR QFW_INSTALL_PREFIX ,
-.BR QFW_VENV ,
-.BR QFW_SHARED_ROOT ,
-.BR QFW_SITE_CONFIG ,
-.BR QFW_SITE_RUN_ROOT ,
-.BR QFW_DIR_NODE ,
-.BR QFW_NWQSIM_NODE ,
-.BR QFW_IQM_NODE ,
-.BR QFW_SHIM_NODE ,
-.BR QFW_SIMULATOR_NODES ,
-.BR QFW_GATEWAY_HOST ,
-.BR QFW_GATEWAY_PORT ,
-.BR QFW_GATEWAY_CONFIG ,
-.BR QFW_GATEWAY_USER ,
-.BR QFW_GATEWAY_LOG_DIR ,
-and
-.BR QFW_SITE_START_TIMEOUT .
+For
+.BR status ,
+one machine-readable document: overall state, per-service state, the
+module's state name, the manager's last record, and any error.
+.TP
+.BI \-\-timeout " seconds"
+How long
+.B start
+waits for one service (default 330, the module's start-timeout plus a
+margin).
+.TP
+.B \-\-dry-run
+Print the RPCs that would be sent, reading the configuration file named by
+.B QFW_FLUX_CONFIG
+(default
+.IR /etc/flux/system/conf.d/qfw.toml )
+instead of a broker.
 .SH FILES
 .TP
-.I /etc/openqse/qfw/site.yaml
-Default QFw site configuration.
+.I /etc/flux/system/conf.d/qfw.toml
+The service plane: QFw install paths, the directory host, one table per QPM
+with its host.
 .TP
-.I /etc/openqse/qfw-slurm/gateway.yaml
-Default QFw Slurm gateway configuration.
+.I /usr/local/lib/flux/modules/qfw-service.py
+The broker module.
 .TP
 .I /var/lib/qfw-site-services
-Default administrator-owned manager state root on each service host.
-.TP
-.I /var/lib/qfw-site-services/gateway/supervisor.pid
-Default gateway-supervisor PID record.
-.TP
-.I /var/log/qfw-slurm-gateway/gateway.log
-Default gateway-supervisor and process log.
+Manager state, on the host that runs the service (flux-lead).
 .SH EXAMPLES
 .nf
-qfw-site-services start
-qfw-site-services status --target nwqsim
-qfw-site-services restart --target gateway
-qfw-site-services recover --target shim
-qfw-site-services recover --target iqm
-qfw-site-services stop --target all
+qfw-site-services status
+qfw-site-services status --json --target nwqsim
+qfw-site-services restart --target shim
+flux module list            # qfw-service on this rank
+flux dmesg | grep qfw-service
 .fi
-.SH SECURITY
-The command requires root for live actions.  It passes protected configuration
-paths to the QPM and does not display or replace credential contents.
 .SH SEE ALSO
+.BR flux-module (1),
+.BR flux-modprobe (1),
 .BR qfw-dir-svc (1),
-.BR qfw-qpm-svc (1),
-.BR qfw-sinfo (1),
-.BR qfw-squeue (1)
+.BR qfw-qpm-svc (1)

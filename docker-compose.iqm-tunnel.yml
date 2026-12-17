@@ -1,10 +1,10 @@
 # Compose overlay: reach IQM through an SSH tunnel, for use OFF the ORNL network.
 #
-# Stack this on top of docker-compose.iqm.yml -- it adds only name resolution,
-# not credentials:
+# It adds only name resolution; credentials are each user's own, under
+# ~/.qfw (see IQM-ACCESS.md):
 #
 #   docker compose --env-file qfw-install.env -f docker-compose.yml \
-#       -f docker-compose.iqm.yml -f docker-compose.iqm-tunnel.yml up -d
+#       -f docker-compose.iqm-tunnel.yml up -d
 #
 # DO NOT USE THIS ON THE ORNL NETWORK. It overrides DNS for the IQM host,
 # pointing it at the Docker host gateway. On-site, where the name resolves
@@ -20,14 +20,21 @@
 # The URL in shared-dir/iqm-device-access.yaml must carry the tunnel port
 # (8443), since binding 443 on the host needs root. See IQM-ACCESS.md.
 #
-# If your endpoint is not the ORNL q20, change the hostname in all five entries
-# to match IQM_HOST in iqm-tunnel.env.
+# If your endpoint is not the ORNL q20, change the hostname below to match
+# IQM_HOST in iqm-tunnel.env. Every broker needs it: the IQM client runs
+# inside the user's job, on whichever compute node the job lands on.
+
+x-tunnel: &tunnel
+  extra_hosts:
+    - "qccsw.ccs.ornl.gov:host-gateway"
 
 services:
-  slurmctld:
-    extra_hosts:
-      - "qccsw.ccs.ornl.gov:host-gateway"
-
-  iqm-head:
-    extra_hosts:
-      - "qccsw.ccs.ornl.gov:host-gateway"
+  flux-lead: *tunnel
+  c1: *tunnel
+  c2: *tunnel
+  c3: *tunnel
+  c4: *tunnel
+  c5: *tunnel
+  c6: *tunnel
+  c7: *tunnel
+  c8: *tunnel

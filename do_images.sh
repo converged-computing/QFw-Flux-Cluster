@@ -5,17 +5,17 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/qfw-install.env"
 
-DEFAULT_IMAGE_NAME="qfw-slurm-cluster"
-DEFAULT_IMAGE_TAG="rocky10.1"
+DEFAULT_IMAGE_NAME="qfw-flux-cluster"
+DEFAULT_IMAGE_TAG="noble"
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
-List local Docker images relevant to this QFw Slurm cluster.
+List local Docker images relevant to this QFw Flux cluster.
 
 Options:
-  --project              Show common QFw Slurm image names. This is default.
+  --project              Show common QFw Flux image names. This is default.
   --configured           Show only the image configured in qfw-install.env.
   --all                  Show all local Docker image repositories.
   --dangling             Show dangling local images.
@@ -32,8 +32,8 @@ Examples:
   ./do_images.sh
   ./do_images.sh --configured
   ./do_images.sh --all
-  ./do_images.sh --repo ghcr.io/openqse/qfw-slurm-cluster
-  ./do_images.sh --repo ghcr.io/openqse/qfw-slurm-cluster --tag 20260503-v1.0
+  ./do_images.sh --repo ghcr.io/openqse/qfw-flux-cluster
+  ./do_images.sh --repo ghcr.io/openqse/qfw-flux-cluster --tag 20260503-v1.0
   ./do_images.sh --configured --history
 EOF
 }
@@ -122,10 +122,8 @@ if [ "${MODE}" = "configured" ]; then
 elif [ "${MODE}" = "project" ]; then
     REPOS=(
         "${IMAGE_NAME}"
-        "qfw-slurm-cluster"
-        "qfw-slurm-env"
-        "ghcr.io/openqse/qfw-slurm-cluster"
-        "ghcr.io/openqse/qfw-slurm-env"
+        "qfw-flux-cluster"
+        "ghcr.io/openqse/qfw-flux-cluster"
     )
 elif [ "${MODE}" = "all" ] || [ "${MODE}" = "dangling" ]; then
     REPOS=()

@@ -1,70 +1,30 @@
 # Run a Heterogeneous NWQSim Job
 
-This recipe creates two classical Slurm components and one allocation-wide
-NWQSim reservation. The persistent directory, DVM, and QPMd remain outside
-both application components.
+**Not available in this cluster.**
 
-## Prerequisites
+The Slurm variant of this recipe created two heterogeneous Slurm components
+with `salloc ... : ...`, putting the quantum allocation options on group 0 and
+a second classical component on group 1, with the persistent directory, DVM,
+and QPM outside both.
 
-- Complete [Start all site services](start-all-site-services.md).
-- Enter the controller as a non-root test user.
+Flux has no heterogeneous-job concept equivalent to Slurm's `:`-separated
+`salloc`/`sbatch` components, and QFw's heterogeneous allocation mode
+(`qfw-srun --het-group`) has no Flux counterpart.
+[flux-qfw](https://github.com/converged-computing/flux-qfw), this cluster's
+counterpart to the removed `qfw-slurm` gateway (see the
+[walkthrough](../walkthrough.md)), ties a single job's device to a QPM
+reservation, but a hybrid job is still one job with two resource entries;
+it does not support multiple components the way a heterogeneous `salloc`
+did, so there is still nothing that ties several Flux job components to one
+QPM reservation.
 
-```bash
-cd /path/to/QFw-SLURM-Cluster
-./do_ssh.sh --user user-a
-```
+If your workload only needs the application and the persistent site NWQSim
+QPM, both reachable from a single node, use
+[Run an NWQSim job](run-nwqsim-job.md) instead: a test user runs the example
+with `--service-mode site` directly against the already-running QPM, with no
+allocation of any kind.
 
-## Allocate Both Components
-
-Put the quantum options on heterogeneous group 0, which runs the application:
-
-```bash
-salloc --partition=normal --nodes=1 --ntasks=1 --time=00:15:00 \
-  --qpu=nwqsim \
-  --workload-kind=hybrid \
-  --circ-count=1 \
-  --max-qubits=5 \
-  --max-depth=20 \
-  --max-shots=1024 \
-  : --partition=normal --nodes=1 --ntasks=1 --time=00:15:00
-```
-
-Run `man 7 qfw-slurm` and `man salloc` for the QPM and heterogeneous option
-contracts. Slurm grants the complete heterogeneous allocation only after QPMd
-accepts the final reservation.
-
-## Run in Group 0
-
-```bash
-source "${QFW_INSTALL_PREFIX}/bin/qfw-activate" \
-  --venv "${QFW_VENV}"
-
-cd "${QFW_SHARE_DIR}/examples"
-qfw-setup --site-config "${QFW_SITE_CONFIG}"
-qfw-srun --het-group 0 tests/test_qiskit_simple.py 5 nwqsim
-```
-
-Run `man 1 qfw-setup`, `man 1 qfw-srun`, and `man 1 qfw-teardown` for the
-application lifecycle. In site mode, `qfw-setup` connects to the existing
-directory and does not start another QPMd.
-
-## Verify Both Groups
-
-Before teardown, these commands should print the same compact tuple set:
-
-```bash
-srun --het-group=0 /bin/sh -c \
-  'printf "%s\n" "${QFW_RESERVATIONS}"'
-srun --het-group=1 /bin/sh -c \
-  'printf "%s\n" "${QFW_RESERVATIONS}"'
-```
-
-## Clean Up
-
-```bash
-qfw-teardown
-qfw-deactivate
-exit
-```
-
-Exiting the allocation releases the one allocation-wide QPM reservation.
+If your workload genuinely needs two coordinated resource groups the way the
+Slurm heterogeneous job did, there is no supported way to build that in this
+cluster today. Do not try to approximate it with two independent `flux run`
+invocations; nothing here binds them to the same QPM reservation.

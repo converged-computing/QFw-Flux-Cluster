@@ -1,0 +1,16 @@
+#!/bin/sh
+#FLUX: --job-name=hellosleep
+#FLUX: --output=job-hellosleep.{{id}}.out
+#FLUX: -t 1m
+#FLUX: --queue=normal
+
+#-- DONE WITH ENV SETUP --
+
+echo -n "[`date`] HELLO from "
+hostname
+
+echo "[`date`] Sleep 10..."
+flux run -n 1 sleep 10
+
+echo -n "[`date`] GOODBYE from "
+hostname

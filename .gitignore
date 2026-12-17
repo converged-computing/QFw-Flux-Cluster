@@ -2,6 +2,15 @@ qfw-install.env
 .env
 *.swp
 
+# Claude devcontainer credentials (see its own header)
+.devcontainer/claude/claude.env
+
+# Sources staged into the docker build context by do_build.sh from
+# --flux-sched-source / --flux-qfw-source local checkouts. Regenerated on
+# every build; only the placeholder keeps the directory tracked.
+/vendor/*
+!/vendor/.gitkeep
+
 # IQM access (see IQM-ACCESS.md). Site- and user-specific; the .example
 # templates beside them are tracked. iqm-creds.json holds a live API token --
 # never commit it.
@@ -24,11 +33,16 @@ docker-compose.override.yml
 # QFw is its own git repo (openQSE/QFw); don't track it from the outer repo
 /shared-dir/QFw/
 
-# SLURM job output captured in the shared dir
+# Flux job output captured in the shared dir
 /shared-dir/*.out
+
+# Test user homes, provisioned at startup, root-owned
+/shared-dir/home/
 
 # In-container QFw build (do_qfw_build.sh) writes these to the shared mount
 /shared-dir/qfw-build/
 /shared-dir/qfw-install/
 /shared-dir/qfw-venv/
 /shared-dir/qfw-site-services/
+
+__pycache__/

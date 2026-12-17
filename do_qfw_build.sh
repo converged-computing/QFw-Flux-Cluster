@@ -28,7 +28,7 @@ Options:
   --jobs N          Parallel build jobs (default: nproc in the container)
   --clean           Remove the build and install trees first
   --skip-venv       Reuse the existing venv, skip all pip installs
-  --container NAME  Container to build in (default: slurmctld)
+  --container NAME  Container to build in (default: flux-lead)
   -h, --help        Show this help
 EOF
 }
@@ -36,7 +36,7 @@ EOF
 JOBS=""
 CLEAN=false
 SKIP_VENV=false
-CONTAINER=slurmctld
+CONTAINER=flux-lead
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -85,7 +85,7 @@ QFW_VENV="${QFW_VENV:-${QFW_DEV_VENV:-${QFW_BASE}/qfw-venv}}"
 QFW_BUILD="${QFW_BUILD:-${QFW_DEV_BUILD:-${QFW_BASE}/qfw-build}}"
 QFW_PREFIX="${QFW_PREFIX:-${QFW_DEV_PREFIX:-${QFW_BASE}/qfw-install}}"
 QFW_HOST_BASE="${QFW_HOST_BASE:-shared-dir}"
-QFW_CONTAINER_NAME="${QFW_CONTAINER_NAME:-slurmctld}"
+QFW_CONTAINER_NAME="${QFW_CONTAINER_NAME:-flux-lead}"
 
 jobs="${QFW_BUILD_JOBS_OVERRIDE:-}"
 [ -n "${jobs}" ] || jobs="$(nproc)"
@@ -137,60 +137,61 @@ if [ "${QFW_SKIP_VENV}" != "true" ]; then
     [ -d "${QFW_VENV}" ] || python3 -m venv "${QFW_VENV}"
     # shellcheck disable=SC1091
     source "${QFW_VENV}/bin/activate"
-    python -m pip install --upgrade pip setuptools wheel
-    python -m pip install -r "${QFW_SRC}/setup/build-requirements.txt"
-    python -m pip install -r "${QFW_SRC}/setup/requirements.txt"
+    # The shim's QRMI/QDMI dependencies come from QFw's own shared pin files
+    # (setup/qdmi-requirements.txt with setup/overrides.txt as --override),
+    # the same files the image venv resolves at build time, so the two
+    # installs stay in step by construction. The hardcoded iqm-qdmi/mqt-core
+    # pins this replaces had drifted from QFw main (its qdmi-requirements.txt
+    # asks for mqt-core 4.2.1). uv rather than pip because pip has no
+    # --override; the image bakes uv into /usr/local/bin.
+    if ! command -v uv >/dev/null 2>&1; then
+        echo "No uv in this container; rebuild the cluster image first." >&2
+        exit 1
+    fi
+    if [ ! -f "${QFW_SRC}/setup/qdmi-requirements.txt" ]; then
+        echo "No QDMI requirements at ${QFW_SRC}/setup/qdmi-requirements.txt." >&2
+        echo "Select a QFw checkout containing the shared QDMI requirements." >&2
+        exit 1
+    fi
+    if [ ! -f "${QFW_SRC}/setup/overrides.txt" ]; then
+        echo "No dependency overrides at ${QFW_SRC}/setup/overrides.txt." >&2
+        echo "This file may be empty but must exist for do_qfw_build.sh to work." >&2
+        exit 1
+    fi
+    uv pip install --python "${QFW_VENV}" --upgrade pip setuptools wheel
 
-    # Shim dependencies. These used to be baked into the image venv. The C ABI
-    # in ${QRMI_PREFIX}/lib is built at image build time, so the bindings are
-    # pinned to the same QRMI_VERSION the image exported.
+    # The C ABI in ${QRMI_PREFIX}/lib is built at image build time, so the
+    # Python bindings are pinned to the same QRMI_VERSION the image exported.
     qrmi_pin="${QRMI_VERSION:-${QFW_VERSION_FALLBACK:-}}"
     if [ -n "${qrmi_pin}" ]; then
         echo "== qrmi bindings pinned to ${qrmi_pin}"
-        python -m pip install "qrmi==${qrmi_pin}"
+        qrmi_requirement="qrmi==${qrmi_pin}"
     else
         echo "No QRMI version pin available; installing unpinned qrmi" >&2
-        python -m pip install qrmi
+        qrmi_requirement="qrmi"
     fi
-    # QDMI-on-IQM. The base package is all the shim needs: it carries the IQM
-    # device library plus the stable device ID and prefix the QDMI driver
-    # registers it under. The [qiskit] extra is still deliberately NOT
-    # installed: it only buys MQT Core's Qiskit adapter (iqm.qdmi.qiskit),
-    # which the shim does not import, and Qiskit itself already comes from
-    # QFw's setup/requirements.txt.
-    #
-    # The floor is 1.4, which is where the device library serves the QDMI queue
-    # properties and moves to QDMI 1.3.3. That last part matters more than it
-    # looks: 1.3.0 built against QDMI 1.3.2, one patch release behind the 1.3.3
-    # that mqt-core 3.9 uses, and a property added in 1.3.3 came back from the
-    # older library as INVALIDARGUMENT rather than NOTSUPPORTED. Matching the
-    # two sides removes that whole class of confusion.
-    python -m pip install 'iqm-qdmi>=1.4'
-
-    # mqt-core 3.8.0 replaced fomac.add_dynamic_device_library with
-    # register_device/open_device, and 3.9.0 moved the Python module from
-    # mqt.core.fomac to mqt.core.qdmi (the old name still works but warns).
-    # services/svc_lib_qpm/drivers/qdmi_driver.py calls the 3.9 API.
-    #
-    # 3.9.2 rather than 3.9.0 keeps this in step with iqm-qdmi 1.4.0. The two
-    # projects handed the IQM JSON conversion across in a matched pair: mqt-core
-    # 3.9.1 removed qiskit_to_iqm_json and iqm-qdmi 1.4.0 took it over. QFw uses
-    # neither side of that converter, so the pairing does not gate us, but
-    # running one half of a handoff against the other half's predecessor is not
-    # a state worth being in. iqm-qdmi 1.4.0's own [qiskit] extra now asks for
-    # mqt-core ~=3.9.1, so this also keeps that extra restorable if it is ever
-    # wanted. Installed after iqm-qdmi so this pin wins over what that resolves.
-    python -m pip install 'mqt-core==3.9.2'
-
-    # The bundled QHW packages (qhw-data, qhw-iqm, qhw-admission, qhw-scheduler)
-    # are installed into site-packages by file copy, so pip never resolves the
-    # dependencies their pyproject.toml declares. qhw-data needs jsonschema for
-    # schema validation, which the shim's qhw record building relies on.
-    python -m pip install 'jsonschema>=4'
+    pulser_requirements=
+    if [ -f "${QFW_SRC}/setup/pulser-requirements.txt" ]; then
+        pulser_requirements="-r ${QFW_SRC}/setup/pulser-requirements.txt"
+    fi
+    # shellcheck disable=SC2086
+    uv pip install --python "${QFW_VENV}" \
+        -r "${QFW_SRC}/setup/build-requirements.txt" \
+        -r "${QFW_SRC}/setup/requirements.txt" \
+        "${qrmi_requirement}" \
+        -r "${QFW_SRC}/setup/qdmi-requirements.txt" \
+        ${pulser_requirements} \
+        --override "${QFW_SRC}/setup/overrides.txt"
 else
     # shellcheck disable=SC1091
     source "${QFW_VENV}/bin/activate"
 fi
+
+# DEFw finds libfabric through pkg-config, and nothing in the image puts
+# libfabric's .pc file on the search path. Without it DEFw builds a TCP-only
+# transport, and a run that asks for DEFW_TRANSPORT=ofi carries on over tcp.
+LIBFABRIC_PREFIX="${LIBFABRIC_PREFIX:-/opt/qfw/libfabric}"
+export PKG_CONFIG_PATH="${LIBFABRIC_PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
 
 echo "== cmake configure"
 cmake -S "${QFW_SRC}" -B "${QFW_BUILD}" \

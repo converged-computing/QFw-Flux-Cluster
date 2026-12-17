@@ -1,0 +1,13 @@
+# The scheduling graph Fluxion loads: the config-derived nodes plus the QPM
+# device vertices, written by flux/generate-scheduling.py on flux-lead at
+# every start (flux-config-resource(5), "scheduling"). The broker amends the
+# R it builds from [[resource.config]] in system.toml with this file.
+#
+# This key lives in its own file, not in system.toml, because the generator
+# derives the nodes with `flux R parse-config system.toml`, and parse-config
+# would otherwise apply this same key: on first start the file does not
+# exist yet, and on later starts it would fold the previous graph in before
+# the devices are added again. The broker reads every *.toml here and merges
+# the [resource] table across files.
+[resource]
+scheduling = "/etc/flux/system/shared/scheduling.json"

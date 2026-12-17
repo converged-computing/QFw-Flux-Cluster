@@ -1,309 +1,107 @@
 #!/bin/bash
+# Offline checks of the service plane wiring: the qfw-site-services client's
+# dry-run plan against flux/conf.d/qfw.toml, and the consistency of that
+# table with the rest of the cluster. Needs no Flux; the live module test is
+# test_qfw_service_module.sh.
 
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 command="${script_dir}/tools/qfw-site-services"
+export QFW_FLUX_CONFIG="${script_dir}/flux/conf.d/qfw.toml"
 temporary="$(mktemp -d)"
 trap 'rm -rf "${temporary}"' EXIT
 
-grep -q '/etc/openqse/qfw-slurm/gateway.yaml' "${command}"
-grep -q '/etc/openqse/qfw-slurm/plugin.conf' \
-	"${script_dir}/config/qfw-slurm/plugstack.conf"
-grep -q '/etc/openqse/qfw-slurm/plugin.conf' \
-	"${script_dir}/config/qfw-slurm/burst-buffer.lua.conf"
-if grep -R -q '/etc/qfw-slurm' \
-	"${script_dir}/Dockerfile" \
-	"${script_dir}/config/qfw-slurm" \
-	"${script_dir}/tools/qfw-site-services"; then
-	echo "retired qfw-slurm configuration root remains" >&2
-	exit 1
-fi
+python3 -m py_compile "${script_dir}/flux/modules/qfw-service.py" \
+	"${script_dir}/flux/modprobe/rc1.d/qfw-service-load.py" "${command}"
+rm -rf "${script_dir}/flux/modules/__pycache__" "${script_dir}/flux/modprobe/rc1.d/__pycache__" \
+	"${script_dir}/tools/__pycache__"
 
+# the cluster's own config: every device job-scoped, no site services
 "${command}" --dry-run start >"${temporary}/start.out"
-grep -q '^slurmctld: qfw-dir-svc start ' "${temporary}/start.out"
-grep -q '^nwqsim-head: qfw-qpm-svc start ' "${temporary}/start.out"
-grep -q '^iqm-head: qfw-qpm-svc start ' "${temporary}/start.out"
-grep -q '^shim-head: qfw-qpm-svc start ' "${temporary}/start.out"
-grep -q '^fake-iqm-head: qfw-qpm-svc start ' "${temporary}/start.out"
-grep -q '^slurmctld: qfw gateway start$' "${temporary}/start.out"
-grep -q 'nwqsim-head,nwqsim-worker-1,nwqsim-worker-2' \
-	"${temporary}/start.out"
-grep -q 'QFw site services are ready' "${temporary}/start.out"
+grep -q '^QFw site services: none configured' "${temporary}/start.out"
+"${command}" --dry-run status --json >"${temporary}/status.json"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["state"]=="none" and d["services"]=={}, d' "${temporary}/status.json"
 
-"${command}" --dry-run status >"${temporary}/status.out"
-grep -q '^slurmctld: qfw-dir-svc status ' "${temporary}/status.out"
-grep -q '^nwqsim-head: qfw-qpm-svc status ' "${temporary}/status.out"
-grep -q '^iqm-head: qfw-qpm-svc status ' "${temporary}/status.out"
-grep -q '^shim-head: qfw-qpm-svc status ' "${temporary}/status.out"
-grep -q '^fake-iqm-head: qfw-qpm-svc status ' "${temporary}/status.out"
-grep -q '^slurmctld: qfw gateway status$' "${temporary}/status.out"
-
-(
-	source "${command}"
-	dry_run=false
-	target=all
-	json_status=false
-	directory_ready() { echo '{"state":"stopped"}'; return 1; }
-	nwqsim_ready() { echo '{"state":"stale"}'; return 1; }
-	iqm_ready() { echo '{"state":"stale"}'; return 1; }
-	shim_ready() { echo '{"state":"stale"}'; return 1; }
-	fake_iqm_ready() { echo '{"state":"stale"}'; return 1; }
-	gateway_managed_ready() { echo 'not-ready'; return 1; }
-	service_status
-) >"${temporary}/health-summary.out"
-cat >"${temporary}/health-summary.expected" <<'EOF'
-QFw site services: DOWN
-
-Directory: DOWN
-NWQSim: DOWN
-IQM: DOWN
-Shim: DOWN
-Fake IQM: DOWN
-Gateway: DOWN
+# a site that opts devices in: the plan, its order, targets and aliases
+cat >"${temporary}/site.toml" <<'EOF'
+[qfw]
+directory = "flux-lead"
+[qfw.qpm.nwqsim]
+scope = "job"
+[qfw.qpm.iqm-ornl-20q]
+host = "flux-lead"
+[qfw.qpm.shim-ornl-20q]
+scope = "site"
+host = "c1"
+[qfw.qpm.fake-iqm]
+host = "flux-lead"
 EOF
-cmp "${temporary}/health-summary.expected" "${temporary}/health-summary.out"
+export QFW_FLUX_CONFIG="${temporary}/site.toml"
+"${command}" --dry-run start >"${temporary}/start.out"
+grep -q '^flux-lead: qfw-service.start directory$' "${temporary}/start.out"
+grep -q '^flux-lead: qfw-service.start iqm-ornl-20q$' "${temporary}/start.out"
+grep -q '^c1: qfw-service.start shim-ornl-20q$' "${temporary}/start.out"
+grep -q '^flux-lead: qfw-service.start fake-iqm$' "${temporary}/start.out"
+grep -q 'QFw site services are ready' "${temporary}/start.out"
+grep -q 'start nwqsim$' "${temporary}/start.out" && { echo 'a job-scoped device must not be a service' >&2; exit 1; }
+[[ "$(grep -n 'start directory$' "${temporary}/start.out" | cut -d: -f1)" -lt \
+   "$(grep -n 'start iqm-ornl-20q$' "${temporary}/start.out" | cut -d: -f1)" ]]
 
-(
-	source "${command}"
-	dry_run=false
-	target=all
-	json_status=true
-	directory_ready() { echo '{"state":"ready"}'; }
-	nwqsim_ready() { echo '{"state":"ready"}'; }
-	iqm_ready() { echo '{"state":"ready"}'; }
-	shim_ready() { echo '{"state":"ready"}'; }
-	fake_iqm_ready() { echo '{"state":"ready"}'; }
-	gateway_managed_ready() { echo 'ready'; }
-	service_status
-) >"${temporary}/health.json"
-python3 - "${temporary}/health.json" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as stream:
-    status = json.load(stream)
-assert status["schema"] == "qfw-site-services-status-v1"
-assert status["state"] == "up"
-assert set(status["services"]) == {
-    "directory", "nwqsim", "iqm", "shim", "fake-iqm", "gateway"
-}
-PY
-
-for target in directory nwqsim iqm shim fake-iqm gateway; do
-	"${command}" --dry-run start --target "${target}" \
-		>"${temporary}/start-${target}.out"
-	"${command}" --dry-run status --target "${target}" \
-		>"${temporary}/status-${target}.out"
-	"${command}" --dry-run restart --target "${target}" \
-		>"${temporary}/restart-${target}.out"
-	"${command}" --dry-run recover --target "${target}" \
-		>"${temporary}/recover-${target}.out"
+"${command}" --dry-run stop >"${temporary}/stop.out"
+directory_line="$(grep -n 'stop directory$' "${temporary}/stop.out" | cut -d: -f1)"
+for qpm in iqm-ornl-20q shim-ornl-20q fake-iqm; do
+	line="$(grep -n "stop ${qpm}$" "${temporary}/stop.out" | cut -d: -f1)"
+	[[ "${line}" -lt "${directory_line}" ]]
 done
-grep -q '^slurmctld: qfw-dir-svc start ' \
-	"${temporary}/start-directory.out"
-grep -q '^nwqsim-head: qfw-qpm-svc start ' \
-	"${temporary}/start-nwqsim.out"
-grep -q '^iqm-head: qfw-qpm-svc start ' \
-	"${temporary}/start-iqm.out"
-grep -q '^shim-head: qfw-qpm-svc start ' \
-	"${temporary}/start-shim.out"
-grep -q '^fake-iqm-head: qfw-qpm-svc start ' \
-	"${temporary}/start-fake-iqm.out"
-grep -q '^slurmctld: qfw gateway start$' \
-	"${temporary}/start-gateway.out"
+
+for target in directory iqm shim fake-iqm iqm-ornl-20q; do
+	"${command}" --dry-run start --target "${target}" >"${temporary}/start-${target}.out"
+	[[ "$(wc -l <"${temporary}/start-${target}.out")" -eq 2 ]]
+done
+grep -q 'flux-lead: qfw-service.start iqm-ornl-20q' "${temporary}/start-iqm.out"
 if "${command}" --dry-run status --target missing >/dev/null 2>&1; then
 	echo "unknown target unexpectedly succeeded" >&2
 	exit 1
 fi
+export QFW_FLUX_CONFIG="${script_dir}/flux/conf.d/qfw.toml"
 
-"${command}" --dry-run stop >"${temporary}/stop.out"
-gateway_line="$(grep -n 'qfw gateway stop$' "${temporary}/stop.out" | cut -d: -f1)"
-fake_iqm_line="$(grep -n '^fake-iqm-head: qfw-qpm-svc stop ' "${temporary}/stop.out" | cut -d: -f1)"
-shim_line="$(grep -n '^shim-head: qfw-qpm-svc stop ' "${temporary}/stop.out" | cut -d: -f1)"
-iqm_line="$(grep -n '^iqm-head: qfw-qpm-svc stop ' "${temporary}/stop.out" | cut -d: -f1)"
-nwqsim_line="$(grep -n '^nwqsim-head: qfw-qpm-svc stop ' "${temporary}/stop.out" | cut -d: -f1)"
-directory_line="$(grep -n '^slurmctld: qfw-dir-svc stop ' "${temporary}/stop.out" | cut -d: -f1)"
-[[ "${gateway_line}" -lt "${fake_iqm_line}" ]]
-[[ "${fake_iqm_line}" -lt "${shim_line}" ]]
-[[ "${shim_line}" -lt "${iqm_line}" ]]
-[[ "${iqm_line}" -lt "${nwqsim_line}" ]]
-[[ "${nwqsim_line}" -lt "${directory_line}" ]]
+# every scheduled device has a [qfw.qpm] table, all job-scoped, and no site
+# credentials exist anywhere in the image
+python3 - "${script_dir}" <<'PY'
+import re
+import sys
+import tomllib
 
-(
-	source "${command}"
-	dry_run=false
-	directory_ready() { return 0; }
-	nwqsim_ready() { return 0; }
-	iqm_ready() { return 0; }
-	shim_ready() { return 0; }
-	fake_iqm_ready() { return 0; }
-	gateway_managed_ready() { return 0; }
-	run_qfw() { return 99; }
-	run_gateway() { return 99; }
-	start_services
-) >"${temporary}/already-ready.out"
-grep -q 'Directory service is already ready' "${temporary}/already-ready.out"
-grep -q 'NWQSim QPM is already ready' "${temporary}/already-ready.out"
-grep -q 'IQM QPM is already ready' "${temporary}/already-ready.out"
-grep -q 'Shim QPM is already ready' "${temporary}/already-ready.out"
-grep -q 'Fake IQM QPM is already ready' "${temporary}/already-ready.out"
-grep -q 'QFw Slurm gateway is already ready' "${temporary}/already-ready.out"
-
-: >"${temporary}/non-ready.events"
-: >"${temporary}/non-ready.calls"
-(
-	source "${command}"
-	dry_run=false
-	directory_ready() { return 1; }
-	nwqsim_ready() { return 1; }
-	iqm_ready() { return 1; }
-	shim_ready() { return 1; }
-	fake_iqm_ready() { return 1; }
-	gateway_managed_ready() { return 1; }
-	require_directory() { return 0; }
-	wait_for_gateway() { return 0; }
-	stop_directory() { echo stop-directory >>"${temporary}/non-ready.calls"; }
-	stop_nwqsim() { echo stop-nwqsim >>"${temporary}/non-ready.calls"; }
-	stop_iqm() { echo stop-iqm >>"${temporary}/non-ready.calls"; }
-	stop_shim() { echo stop-shim >>"${temporary}/non-ready.calls"; }
-	stop_fake_iqm() { echo stop-fake-iqm >>"${temporary}/non-ready.calls"; }
-	stop_gateway() { echo stop-gateway >>"${temporary}/non-ready.calls"; }
-	run_qfw() { echo "run-qfw:$1:$2" >>"${temporary}/non-ready.calls"; }
-	run_gateway() { echo "run-gateway:$1" >>"${temporary}/non-ready.calls"; }
-	start_directory
-	start_nwqsim
-	start_iqm
-	start_shim
-	start_fake_iqm
-	start_gateway
-) >"${temporary}/non-ready.events"
-grep -q 'Directory service is not ready; cleaning retained state' \
-	"${temporary}/non-ready.events"
-grep -q '^stop-directory$' "${temporary}/non-ready.calls"
-grep -q 'NWQSim QPM is not ready; cleaning retained state' \
-	"${temporary}/non-ready.events"
-grep -q '^stop-nwqsim$' "${temporary}/non-ready.calls"
-grep -q 'IQM QPM is not ready; cleaning retained state' \
-	"${temporary}/non-ready.events"
-grep -q '^stop-iqm$' "${temporary}/non-ready.calls"
-grep -q 'Shim QPM is not ready; cleaning retained state' \
-	"${temporary}/non-ready.events"
-grep -q '^stop-shim$' "${temporary}/non-ready.calls"
-grep -q 'Fake IQM QPM is not ready; cleaning retained state' \
-	"${temporary}/non-ready.events"
-grep -q '^stop-fake-iqm$' "${temporary}/non-ready.calls"
-grep -q 'QFw Slurm gateway is not ready; cleaning retained state' \
-	"${temporary}/non-ready.events"
-grep -q '^stop-gateway$' "${temporary}/non-ready.calls"
-[[ "$(grep -c '^run-qfw:' "${temporary}/non-ready.calls")" -eq 5 ]]
-grep -q '^run-gateway:start$' "${temporary}/non-ready.calls"
-
-(
-	source "${command}"
-	dry_run=false
-	directory_up=false
-	nwqsim_up=true
-	iqm_up=true
-	shim_up=true
-	fake_iqm_up=true
-	gateway_up=true
-	directory_ready() { ${directory_up}; }
-	nwqsim_ready() { ${nwqsim_up}; }
-	iqm_ready() { ${iqm_up}; }
-	shim_ready() { ${shim_up}; }
-	fake_iqm_ready() { ${fake_iqm_up}; }
-	gateway_managed_ready() { ${gateway_up}; }
-	stop_gateway() { echo stop-gateway; gateway_up=false; }
-	stop_fake_iqm() { echo stop-fake-iqm; fake_iqm_up=false; }
-	stop_shim() { echo stop-shim; shim_up=false; }
-	stop_iqm() { echo stop-iqm; iqm_up=false; }
-	stop_nwqsim() { echo stop-nwqsim; nwqsim_up=false; }
-	start_directory() { echo start-directory; directory_up=true; }
-	start_nwqsim() { echo start-nwqsim; nwqsim_up=true; }
-	start_iqm() { echo start-iqm; iqm_up=true; }
-	start_shim() { echo start-shim; shim_up=true; }
-	start_fake_iqm() { echo start-fake-iqm; fake_iqm_up=true; }
-	start_gateway() { echo start-gateway; gateway_up=true; }
-	stop_directory() { echo stop-directory; directory_up=false; }
-	start_services
-) >"${temporary}/partial-state.out"
-sed '/QFw site services are ready/d' "${temporary}/partial-state.out" \
-	>"${temporary}/partial-state.events"
-cat >"${temporary}/partial-state.expected" <<'EOF'
-stop-gateway
-stop-fake-iqm
-stop-shim
-stop-iqm
-stop-nwqsim
-start-directory
-start-nwqsim
-start-iqm
-start-shim
-start-fake-iqm
-start-gateway
-EOF
-cmp "${temporary}/partial-state.expected" "${temporary}/partial-state.events"
-
-: >"${temporary}/rollback.events"
-(
-	source "${command}"
-	dry_run=false
-	directory_up=true
-	nwqsim_up=false
-	iqm_up=false
-	shim_up=false
-	directory_ready() { ${directory_up}; }
-	nwqsim_ready() { ${nwqsim_up}; }
-	iqm_ready() { ${iqm_up}; }
-	shim_ready() { ${shim_up}; }
-	fake_iqm_ready() { return 1; }
-	gateway_managed_ready() { return 1; }
-	start_directory() { return 0; }
-	start_nwqsim() {
-		echo start-nwqsim >>"${temporary}/rollback.events"
-		nwqsim_up=true
-	}
-	start_iqm() {
-		echo start-iqm >>"${temporary}/rollback.events"
-		iqm_up=true
-	}
-	start_shim() {
-		echo start-shim >>"${temporary}/rollback.events"
-		shim_up=true
-	}
-	start_fake_iqm() {
-		echo fail-fake-iqm >>"${temporary}/rollback.events"
-		return 1
-	}
-	stop_shim() {
-		echo stop-shim >>"${temporary}/rollback.events"
-		shim_up=false
-	}
-	stop_iqm() {
-		echo stop-iqm >>"${temporary}/rollback.events"
-		iqm_up=false
-	}
-	stop_nwqsim() {
-		echo stop-nwqsim >>"${temporary}/rollback.events"
-		nwqsim_up=false
-	}
-	stop_directory() {
-		echo stop-directory >>"${temporary}/rollback.events"
-		directory_up=false
-	}
-	! start_services
-)
-grep -q '^start-nwqsim$' "${temporary}/rollback.events"
-grep -q '^start-iqm$' "${temporary}/rollback.events"
-grep -q '^start-shim$' "${temporary}/rollback.events"
-grep -q '^fail-fake-iqm$' "${temporary}/rollback.events"
-grep -q '^stop-shim$' "${temporary}/rollback.events"
-grep -q '^stop-iqm$' "${temporary}/rollback.events"
-grep -q '^stop-nwqsim$' "${temporary}/rollback.events"
-if grep -q '^stop-directory$' "${temporary}/rollback.events"; then
-	echo "rollback stopped a pre-existing directory" >&2
+repo = sys.argv[1]
+with open(f"{repo}/flux/conf.d/qfw.toml", "rb") as fh:
+    qfw = tomllib.load(fh)["qfw"]
+with open(f"{repo}/flux/generate-scheduling.py") as fh:
+    defaults = re.search(r"DEFAULT_QPUS = \[(.*?)\]", fh.read(), re.S).group(1)
+devices = {item.split("=")[0] for item in re.findall(r'"([^"]+)"', defaults)}
+assert set(qfw["qpm"]) == devices, (sorted(qfw["qpm"]), sorted(devices))
+assert all(spec.get("scope") == "job" for spec in qfw["qpm"].values()), qfw["qpm"]
+assert "directory" not in qfw, "no site directory service by default"
+print("qfw.toml: every scheduled device is job-scoped; no site services")
+PY
+if grep -q '^COPY.*\(qpu-users.json\|device-access.yaml\)' "${script_dir}/Dockerfile"; then
+	echo "the image must not carry credentials or device-access files" >&2
 	exit 1
 fi
+grep -q '/etc/openqse/qfw/device' "${script_dir}/tools/provision-qfw-cluster.sh" && { echo "provisioning must not install root-owned device files" >&2; exit 1; }
+grep -q '"${home}/.qfw"' "${script_dir}/tools/provision-qfw-cluster.sh"
+grep -q 'QFW_DEVICE_ACCESS_CFG="${HOME}/.qfw/device-access.yaml"' "${script_dir}/config/qfw-user-profile.sh"
+grep -q 'device-access-config: ${QFW_DEVICE_ACCESS_CFG}' "${script_dir}/config/site.yaml"
+
+grep -q '^COPY flux/modules/qfw-service.py /usr/local/lib/flux/modules/qfw-service.py$' "${script_dir}/Dockerfile"
+grep -q '^ENV FLUX_MODULE_PATH_PREPEND=/usr/local/lib/flux/modules$' "${script_dir}/Dockerfile"
+grep -q '^COPY flux/flux-launch-agent /usr/local/libexec/flux-qfw-cluster/flux-launch-agent$' "${script_dir}/Dockerfile"
+bash -n "${script_dir}/flux/flux-launch-agent"
+grep -q '^COPY flux/modprobe/modprobe.d/qfw.toml /etc/flux/modprobe/modprobe.d/qfw.toml$' "${script_dir}/Dockerfile"
+grep -q '^COPY flux/modprobe/rc1.d/qfw-service-load.py /etc/flux/modprobe/rc1.d/qfw-service-load.py$' "${script_dir}/Dockerfile"
+grep -q '^  - ./flux/modules:/usr/local/lib/flux/modules:ro,z$' "${script_dir}/docker-compose.yml"
+grep -q '^  - ./flux/flux-launch-agent:/usr/local/libexec/flux-qfw-cluster/flux-launch-agent:ro,z$' "${script_dir}/docker-compose.yml"
+grep -q '^  - ./flux/modprobe/modprobe.d/qfw.toml:/etc/flux/modprobe/modprobe.d/qfw.toml:ro,z$' "${script_dir}/docker-compose.yml"
+grep -q '^  - ./flux/modprobe/rc1.d/qfw-service-load.py:/etc/flux/modprobe/rc1.d/qfw-service-load.py:ro,z$' "${script_dir}/docker-compose.yml"
 
 echo "qfw-site-services dry-run lifecycle passed"

@@ -1,199 +1,225 @@
-FROM rockylinux/rockylinux:10.1.20251123
+ARG FLUX_BASE_IMAGE=fluxrm/flux-core:noble
+FROM ${FLUX_BASE_IMAGE}
 
-LABEL org.opencontainers.image.source="https://github.com/giovtorres/slurm-docker-cluster" \
-      org.opencontainers.image.title="slurm-docker-cluster" \
-      org.opencontainers.image.description="Slurm Docker cluster on Rocky Linux 10.1" \
-      org.label-schema.docker.cmd="docker compose up -d" \
-      maintainer="Giovanni Torres"
+LABEL org.opencontainers.image.source="https://github.com/openQSE/QFw-Flux-Cluster" \
+      org.opencontainers.image.title="qfw-flux-cluster" \
+      org.opencontainers.image.description="QFw development cluster on Flux Framework (Ubuntu noble)" \
+      org.label-schema.docker.cmd="docker compose up -d"
 
-#      org.label-schema.docker.cmd="docker-compose up -d" \
+# The fluxrm images end as the unprivileged `fluxuser` with an entrypoint
+# that runs munged and `flux start /bin/bash`. This image installs system
+# software and runs its own multi-container system instance, so switch back
+# to root for the whole build and replace the entrypoint at the end.
+USER root
+WORKDIR /root
+ENV DEBIAN_FRONTEND=noninteractive
 
-####
-# XXX: Getting curl certificate errors with rockylinux
-#      when try to get the mirror list during 'yum makecache'
-#      My HACK is to just disable SSL cert validation in a very
-#      heavy handed way.
-####
+# flux-core is already installed under /usr by the base image (configured
+# with --prefix=/usr --sysconfdir=/etc --localstatedir=/var), so broker
+# config lives in /etc/flux and state in /var/lib/flux. flux-sched is built
+# below from a fork branch, because hybrid jobs need its coschedule queue
+# policy. Everything else adds the QFw stack, the
+# same set the Slurm variant builds on Rocky, using the Ubuntu package names.
 RUN set -ex \
-  && echo 'sslverify=false' >> /etc/yum.conf \
-    && dnf makecache \
-    && dnf -y update \
-    && dnf -y install dnf-plugins-core \
-    && dnf -y install epel-release \
-    && dnf config-manager --set-enabled crb \
-    && dnf -y install \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
        autoconf \
        automake \
        bison \
-       bzip2-devel \
-       diffutils \
-       expat-devel \
-       file \
-       flex \
-       wget \
        bzip2 \
+       ca-certificates \
+       cmake \
        curl \
+       diffutils \
+       environment-modules \
+       file \
        findutils \
-       gdbm-devel \
-       gzip \
-       libffi-devel \
-       libcurl-devel \
-       libtool \
-       lua \
-       lua-devel \
-       m4 \
-       ncurses-devel \
-       openssl \
-       openssl-devel \
-       openssh-clients \
-       openssh-server \
-       perl \
-       patch \
-       libuuid-devel \
-       readline-devel \
-       sqlite-devel \
-       tar \
-       tk-devel \
+       flex \
+       g++ \
        gcc \
-       gcc-c++ \
-       gcc-gfortran \
+       gfortran \
        git \
        gnupg \
+       gzip \
+       hwloc \
+       iproute2 \
+       less \
+       libbz2-dev \
+       libcurl4-openssl-dev \
+       libevent-dev \
+       libexpat1-dev \
+       libffi-dev \
+       libgdbm-dev \
+       libhwloc-dev \
+       libboost-dev \
+       libboost-graph-dev \
+       libjansson-dev \
+       liblzma-dev \
+       libncurses-dev \
+       libopenblas-dev \
+       libpmix-dev \
+       libreadline-dev \
+       libsqlite3-dev \
+       libssl-dev \
+       libtool \
+       libyaml-cpp-dev \
+       libedit-dev \
+       libuuid1 \
+       m4 \
        make \
-       munge \
-       munge-devel \
-       python3.12-devel \
-       python3-devel \
-       python3-pip \
-       python3 \
-       mariadb-server \
-       mariadb-devel \
+       ninja-build \
+       nlohmann-json3-dev \
+       openssh-client \
+       openssh-server \
+       openssl \
+       patch \
+       perl \
+       pkg-config \
+       procps \
        psmisc \
-       bash-completion \
-       xz-devel \
-       vim-enhanced \
-       json-c-devel \
-       libjwt-devel \
-       libyaml-devel \
-       zlib-devel \
-    && dnf clean all \
-    && rm -rf /var/cache/yum
+       python3 \
+       python3-dev \
+       python3-pip \
+       python3-venv \
+       python3-yaml \
+       python3-jsonschema \
+       jq \
+       rsync \
+       swig \
+       tar \
+       uuid-dev \
+       vim \
+       wget \
+       xz-utils \
+       zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
 
-RUN pip3 install Cython pytest
-
-ARG HTTP_PARSER_VERSION=v2.9.4
-ARG HTTP_PARSER_PREFIX=/opt/qfw/http-parser
+# ----------------------------------------------------------------------
+# Fluxion (flux-sched) from the fork branch that carries the hold RPC and
+# the coschedule queue policy (branch hold, rebased on current master;
+# coschedule is the older cut on v0.53.0), and flux-qfw,
+# the CLI and job shell plugins that put QFw QPMs into Fluxion's graph. The
+# device vertices are plain JGF written by flux-qfw, so the graph itself
+# needs nothing from the fork. Either may come from a
+# local checkout staged by do_build.sh under vendor/ (for work that is not
+# on GitHub yet); otherwise it is cloned.
+#
+# sysconfdir must be /etc: flux-sched drops its modprobe definition there,
+# which is what makes Fluxion replace sched-simple at broker start.
+# ----------------------------------------------------------------------
+ARG FLUX_SCHED_REPOSITORY=https://github.com/vsoch/flux-sched.git
+ARG FLUX_SCHED_REF=hold
+# flux-sched reads its version from flux-sched.ver, or else runs git describe
+# in the directory cmake starts from, which is not the source tree. So we
+# always write flux-sched.ver. It comes from git describe inside the source
+# when there is a .git, and from this value when there is not.
+ARG FLUX_SCHED_VERSION=0.53.0
+ARG FLUX_QFW_REPOSITORY=https://github.com/converged-computing/flux-qfw.git
+ARG FLUX_QFW_REF=main
+COPY vendor /tmp/vendor
+RUN set -ex \
+    && if [ -f /tmp/vendor/flux-sched/CMakeLists.txt ]; then \
+         mv /tmp/vendor/flux-sched /tmp/flux-sched; \
+       else \
+         git clone --branch "${FLUX_SCHED_REF}" "${FLUX_SCHED_REPOSITORY}" /tmp/flux-sched; \
+       fi \
+    && if [ -d /tmp/flux-sched/.git ]; then \
+         git -C /tmp/flux-sched describe --always | sed 's/^v//' > /tmp/flux-sched/flux-sched.ver; \
+       elif [ ! -f /tmp/flux-sched/flux-sched.ver ]; then \
+         echo "${FLUX_SCHED_VERSION}" > /tmp/flux-sched/flux-sched.ver; \
+       fi \
+    && cat /tmp/flux-sched/flux-sched.ver \
+    && cmake -S /tmp/flux-sched -B /tmp/flux-sched/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DCMAKE_INSTALL_SYSCONFDIR=/etc \
+        -DCMAKE_INSTALL_LOCALSTATEDIR=/var \
+    && ninja -C /tmp/flux-sched/build \
+    && ninja -C /tmp/flux-sched/build install \
+    && rm -rf /tmp/flux-sched \
+    && test -f /usr/lib/flux/modules/sched-fluxion-qmanager.so \
+    && test -f /etc/flux/modprobe/modprobe.d/fluxion.toml \
+    && test -f /usr/lib/flux/modules/sched-fluxion-resource.so
 
 RUN set -ex \
-    && git clone --branch "${HTTP_PARSER_VERSION}" --depth=1 https://github.com/nodejs/http-parser.git /tmp/http-parser \
-    && cd /tmp/http-parser \
-    && make -j"$(nproc)" package library \
-    && mkdir -p "${HTTP_PARSER_PREFIX}/include" "${HTTP_PARSER_PREFIX}/lib" \
-    && cp http_parser.h "${HTTP_PARSER_PREFIX}/include/" \
-    && cp libhttp_parser.a "${HTTP_PARSER_PREFIX}/lib/" \
-    && cp libhttp_parser.so* "${HTTP_PARSER_PREFIX}/lib/" \
-    && rm -rf /tmp/http-parser
+    && if [ -f /tmp/vendor/flux-qfw/pyproject.toml ]; then \
+         mv /tmp/vendor/flux-qfw /tmp/flux-qfw; \
+       else \
+         git clone --depth=1 --branch "${FLUX_QFW_REF}" "${FLUX_QFW_REPOSITORY}" /tmp/flux-qfw; \
+       fi \
+    && python3 -m pip install --break-system-packages /tmp/flux-qfw \
+    && install -d -m 0755 /etc/flux/cli/plugins \
+    && install -m 0644 /tmp/flux-qfw/cli-plugins/qfw.py /etc/flux/cli/plugins/qfw.py \
+    && rm -rf /tmp/flux-qfw /tmp/vendor \
+    && flux-qfw --help >/dev/null \
+    && python3 -c 'import flux_qfw.cli_plugin'
 
-ARG GOSU_VERSION=1.17
-
-#    && gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys B42F6819007F00F88E364FD4036A9C25BF357DD4 \
-
-RUN set -ex \
-    && wget -O /usr/local/bin/gosu "https://github.com/tianon/gosu/releases/download/$GOSU_VERSION/gosu-amd64" \
-    && wget -O /usr/local/bin/gosu.asc "https://github.com/tianon/gosu/releases/download/$GOSU_VERSION/gosu-amd64.asc" \
-    && export GNUPGHOME="$(mktemp -d)" \
-    && curl --insecure -fsSL "https://keys.openpgp.org/pks/lookup?op=get&search=0xB42F6819007F00F88E364FD4036A9C25BF357DD4" | gpg --import \
-    && gpg --batch --verify /usr/local/bin/gosu.asc /usr/local/bin/gosu \
-    && rm -rf "${GNUPGHOME}" /usr/local/bin/gosu.asc \
-    && chmod +x /usr/local/bin/gosu \
-    && gosu nobody true
-
-ARG SLURM_TAG
-ARG GCC13_ROOT=/usr
 ARG LIBFABRIC_REF=v2.3.1
 ARG LIBFABRIC_PREFIX=/opt/qfw/libfabric
-ARG OMPI_REF=v5.0.9
+ARG OMPI_VERSION=5.0.9
 ARG OMPI_PREFIX=/opt/qfw/openmpi
 ARG OSU_OMB_VERSION=7.5.2
 ARG OSU_OMB_PREFIX=/opt/qfw/osu-micro-benchmarks
-
-RUN set -x \
-    && git clone -b ${SLURM_TAG} --single-branch --depth=1 https://github.com/SchedMD/slurm.git \
-    && pushd slurm \
-    && ./configure --enable-debug --prefix=/usr --sysconfdir=/etc/slurm \
-        --with-mysql_config=/usr/bin  --libdir=/usr/lib64 \
-        --with-http-parser="${HTTP_PARSER_PREFIX}" --with-yaml=/usr --with-jwt=/usr \
-    && make install \
-    && test -x /usr/lib64/slurm/job_submit_lua.so \
-    && test -x /usr/lib64/slurm/burst_buffer_lua.so \
-    && install -D -m644 etc/cgroup.conf.example /etc/slurm/cgroup.conf.example \
-    && install -D -m644 etc/slurm.conf.example /etc/slurm/slurm.conf.example \
-    && install -D -m644 etc/slurmdbd.conf.example /etc/slurm/slurmdbd.conf.example \
-    && install -D -m644 contribs/slurm_completion_help/slurm_completion.sh /etc/profile.d/slurm_completion.sh \
-    && sed -i '1a case $- in *i*) ;; *) return 0 2>/dev/null || exit 0 ;; esac' \
-        /etc/profile.d/slurm_completion.sh \
-    && popd \
-    && rm -rf slurm \
-    && groupadd -r --gid=990 slurm \
-    && useradd -r -g slurm --uid=990 slurm \
-    && mkdir /etc/sysconfig/slurm \
-        /var/spool/slurmd \
-        /var/run/slurmd \
-        /var/run/slurmdbd \
-        /var/lib/slurmd \
-        /var/log/slurm \
-        /data \
-    && touch /var/lib/slurmd/node_state \
-        /var/lib/slurmd/front_end_state \
-        /var/lib/slurmd/job_state \
-        /var/lib/slurmd/resv_state \
-        /var/lib/slurmd/trigger_state \
-        /var/lib/slurmd/assoc_mgr_state \
-        /var/lib/slurmd/assoc_usage \
-        /var/lib/slurmd/qos_usage \
-        /var/lib/slurmd/fed_mgr_state \
-    && chown -R slurm:slurm /var/*/slurm* \
-    && install -d -m 0700 /etc/munge \
-    && dd if=/dev/urandom bs=1 count=1024 of=/etc/munge/munge.key status=none \
-    && chown -R munge:munge /etc/munge \
-    && chmod 0400 /etc/munge/munge.key
+ARG FLUX_PMIX_REF=v0.7.1
 
 RUN set -ex \
-    && dnf -y install environment-modules \
-    && dnf clean all \
-    && rm -rf /var/cache/yum
-
-RUN set -ex \
-    && export PATH="${GCC13_ROOT}/bin:${PATH}" \
-    && export LD_LIBRARY_PATH="${GCC13_ROOT}/lib64:${LD_LIBRARY_PATH}" \
-    && export CC="${GCC13_ROOT}/bin/gcc" \
-    && export CXX="${GCC13_ROOT}/bin/g++" \
-    && export FC="${GCC13_ROOT}/bin/gfortran" \
     && git clone https://github.com/ofiwg/libfabric.git /tmp/libfabric \
     && cd /tmp/libfabric \
     && git checkout "${LIBFABRIC_REF}" \
     && ./autogen.sh \
-    && ./configure --prefix="${LIBFABRIC_PREFIX}" CC="${CC}" CXX="${CXX}" FC="${FC}" \
+    && ./configure --prefix="${LIBFABRIC_PREFIX}" \
     && make -j"$(nproc)" all \
     && make install \
     && rm -rf /tmp/libfabric
 
+# Open MPI 5 with its bundled PRRTE. There is no --with-slurm here; PRTE's
+# DVM is launched over ssh (the path QFw's local allocation mode already uses)
+# and MPI jobs started with `flux run` bootstrap through PMIx, which the
+# flux-pmix shell plugin below provides.
+#
+# PMIx, hwloc, and libevent come from Ubuntu (external) rather than Open
+# MPI's bundled copies. flux-pmix links against Ubuntu's libpmix, and the
+# image-wide LD_LIBRARY_PATH puts ${OMPI_PREFIX}/lib first, so a bundled
+# libpmix.so.2 there would shadow the one flux-pmix was built against. One
+# PMIx for both sides is what flux-pmix's own CI images do as well.
+#
+# The release tarball, not a git checkout: a checkout has no pre-built man
+# pages and its docs target needs Sphinx, which fails the build here.
 RUN set -ex \
-    && export PATH="${GCC13_ROOT}/bin:${PATH}" \
-    && export LD_LIBRARY_PATH="${GCC13_ROOT}/lib64:${LD_LIBRARY_PATH}" \
-    && export CC="${GCC13_ROOT}/bin/gcc" \
-    && export CXX="${GCC13_ROOT}/bin/g++" \
-    && export FC="${GCC13_ROOT}/bin/gfortran" \
     && export PKG_CONFIG_PATH="${LIBFABRIC_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH}" \
     && export CPPFLAGS="-I${LIBFABRIC_PREFIX}/include ${CPPFLAGS}" \
     && export LDFLAGS="-L${LIBFABRIC_PREFIX}/lib ${LDFLAGS}" \
-    && git clone --recursive --branch "${OMPI_REF}" https://github.com/open-mpi/ompi.git /tmp/ompi \
+    && ( curl -fsSL -o /tmp/openmpi.tar.bz2 \
+           "https://download.open-mpi.org/release/open-mpi/v${OMPI_VERSION%.*}/openmpi-${OMPI_VERSION}.tar.bz2" \
+         || curl -fsSL -o /tmp/openmpi.tar.bz2 \
+           "https://github.com/open-mpi/ompi/releases/download/v${OMPI_VERSION}/openmpi-${OMPI_VERSION}.tar.bz2" ) \
+    && mkdir -p /tmp/ompi \
+    && tar --no-same-owner -xjf /tmp/openmpi.tar.bz2 -C /tmp/ompi --strip-components=1 \
+    && rm -f /tmp/openmpi.tar.bz2 \
     && cd /tmp/ompi \
-    && ./autogen.pl \
-    && ./configure --prefix="${OMPI_PREFIX}" --with-libfabric="${LIBFABRIC_PREFIX}" --with-slurm CC="${CC}" CXX="${CXX}" FC="${FC}" \
+    && ./configure --prefix="${OMPI_PREFIX}" --with-libfabric="${LIBFABRIC_PREFIX}" \
+        --with-pmix=external --with-hwloc=external --with-libevent=external \
+        --with-prrte=internal \
     && make -j"$(nproc)" all \
     && make install \
     && rm -rf /tmp/ompi
+
+# flux-pmix: the Flux shell plugin that serves PMIx to Open MPI 5 processes
+# launched with `flux run -o pmi=pmix`. It must install into the same prefix
+# as flux-core (/usr in the fluxrm images) so the shell finds it on its
+# default plugin path. Built against Ubuntu's OpenPMIx (libpmix-dev); PMIx
+# is wire-compatible across versions, so Open MPI's bundled client can talk
+# to it.
+RUN set -ex \
+    && git clone --depth=1 --branch "${FLUX_PMIX_REF}" \
+        https://github.com/flux-framework/flux-pmix.git /tmp/flux-pmix \
+    && cd /tmp/flux-pmix \
+    && ./autogen.sh \
+    && ./configure --prefix=/usr \
+    && make -j"$(nproc)" \
+    && make install \
+    && rm -rf /tmp/flux-pmix \
+    && find /usr/lib/flux -name 'pmix*.so' | grep -q .
 
 RUN set -ex \
     && export PATH="${OMPI_PREFIX}/bin:${PATH}" \
@@ -208,31 +234,21 @@ RUN set -ex \
     && make install \
     && rm -rf /tmp/osu-micro-benchmarks-${OSU_OMB_VERSION} /tmp/osu-micro-benchmarks-${OSU_OMB_VERSION}.tar.gz
 
-RUN set -ex \
-    && yum -y install \
-       cmake \
-       gcc-gfortran \
-       openblas-devel \
-       swig \
-    && yum clean all \
-    && rm -rf /var/cache/yum
-
 ARG QFW_BUILD_JOBS=4
 
 # The image contains a complete release installation. A checkout mounted under
 # QFW_BASE remains an optional developer override built by do_qfw_build.sh.
+#
+# QFW_REF is pinned to the same commit the Slurm variant builds from (QFw main
+# with the OpenTelemetry 1.46 fix, merged 2026-12-09) rather than floating on
+# main, so a rebuild is reproducible and moves deliberately.
 ARG QFW_REPOSITORY=https://github.com/openQSE/QFw.git
-ARG QFW_REF=main
+ARG QFW_REF=94256a27fd7244a5961b8abe29e33aae1a7ebe30
 ARG QFW_DEFW_REPOSITORY=
-ARG QFW_SLURM_REPOSITORY=https://github.com/openQSE/qfw-slurm.git
-ARG QFW_SLURM_REF=main
 ARG QFW_IMAGE_SOURCE=/tmp/qfw-source
 ARG QFW_IMAGE_BUILD=/tmp/qfw-build
 ARG QFW_IMAGE_PREFIX=/opt/openqse/qfw
 ARG QFW_IMAGE_VENV=/opt/openqse/qfw-venv
-ARG QFW_SLURM_SOURCE=/tmp/qfw-slurm-source
-ARG QFW_SLURM_BUILD=/tmp/qfw-slurm-build
-ARG QFW_SLURM_PREFIX=/opt/openqse/qfw-slurm
 ARG NWQSIM_PREFIX=/opt/openqse/nwqsim
 ARG TNQVM_PREFIX=/opt/openqse/tnqvm
 ARG SIMULATOR_WORK_ROOT=/tmp/qfw-simulator-build
@@ -261,73 +277,28 @@ RUN set -ex \
     && chmod -R a+rwX /opt/qfw/rust
 ENV PATH=${CARGO_HOME}/bin:${PATH}
 
-RUN set -ex \
-    && dnf -y install ninja-build \
-    && dnf clean all \
-    && rm -rf /var/cache/yum
-
-# QRMI: build the C library (libqrmi.so + qrmi.h) and the SLURM SPANK plugin
-# from source, then install the matching Python bindings from PyPI.
-#
-# A single QRMI_VERSION drives both the git tag (for the C library and the
-# SPANK plugin's QRMI_ROOT) and the PyPI release (for the Python bindings),
+# QRMI: build the C library (libqrmi.so + qrmi.h) from source, then install
+# the matching Python bindings from PyPI. A single QRMI_VERSION drives both,
 # so the C ABI loaded by C/C++ shim consumers matches the bindings loaded
 # into the QFw venv.
+#
+# The Slurm variant also built QRMI's SPANK plugin from
+# qiskit-community/spank-plugins. SPANK is a Slurm plugin interface, so it
+# has no place here. See the Slurm variant's Dockerfile for the full QRMI
+# version history. 0.26.0 (in step with the Slurm variant) carries two fixes
+# reported from this project: S3 settings resolve into a struct field at
+# construction, so concurrent reservations no longer read another user's key
+# pair from process-wide variables (qrmi#288), and the health field is
+# nullable with is_accessible() back on the vendor's own method, closing the
+# flat-response trap against the ORNL q20 (qrmi#287). QFw still never calls
+# is_accessible() itself.
 #
 # NOTE: upstream changed tag convention around the 0.14 release from
 # "vX.Y.Z" to "X.Y.Z" (no leading v). Use the unprefixed form for any
 # release >= 0.14.0; older releases need the "v" prefix.
-# QRMI 0.24.4 with spank-plugins 0.11.0. The plugin links the locally-cloned
-# QRMI via -DQRMI_ROOT, so it must be built against whatever QRMI_VERSION says.
-# Bumping either ARG invalidates the whole RUN layer below, which rebuilds the
-# plugin from scratch, as QRMI's release announcement asks for.
-#
-# 0.24.4 brings the default QuantumResource trait implementations (upstream
-# issue #236, which cites the openQSE QRMI/QDMI analysis report as motivation).
-# A vendor now only overrides what its backend supports and the rest return
-# UnsupportedFunction. For IQM, acquire() still returns a generated UUID without
-# contacting the provider, but it now also logs
-#   WARN qrmi: acquiring resource is not implemented by this resource(...)
-# That warning arrives with no RUST_LOG set, because the Rust-to-Python log
-# bridge is level-filtered rather than off by default. WARN passes, DEBUG does
-# not. So the silent no-op is now an announced one.
-#
-# THE HEALTH-STATUS GAP IS STILL OPEN AND STILL DOES NOT AFFECT US. 0.24.3 was
-# announced as fixing is_accessible() against old IQM servers. It fixes one
-# meaning of old, a server that nests health but omits operational, which now
-# defaults to "online". It does NOT fix a server whose response is genuinely
-# flat, because the health field itself is still required with no default and
-# no alias. THE ORNL q20 IS STILL FLAT, verified 2026-09-08:
-#   {"healthy": true, "updated_at": "..."}
-# so is_accessible() still raises there. The error moved rather than went away,
-# from missing field `operational` on 0.24.0 to missing field `health` on
-# 0.24.4. Reported upstream.
-#
-# QFw is unaffected because it never calls is_accessible(). That call is absent
-# from QrmiDriver.CAPABILITIES and from services/ entirely. target() was
-# re-verified against the q20 on 0.24.4 and returns 20 qubits normally.
-#
-# IF is_accessible() IS EVER WIRED INTO THE SHIM, this pin becomes a live
-# problem until either ORNL's IQM API or QRMI's health model is updated. That
-# is the trigger to revisit.
-#
-# 0.24.0 also added typed errors. The new Python exceptions all subclass
-# RuntimeError, which is what the drivers already catch, so that half is purely
-# additive.
-#
-# Earlier context worth keeping: 0.23.0 renamed the IBM Qiskit Runtime Service
-# resource type to IBM Quantum Compute Service (QRMI_IBM_QRS_ -> QRMI_IBM_QCS_,
-# legacy accepted until 2026-11-21), and 0.22.0 added the static architecture to
-# target() plus Rust-to-Python log bridging and a GIL deadlock fix. The renames
-# do not reach QFw, which opens ResourceType.IQMServer and reads
-# {backend}_QRMI_IQM_ISA_*. The static architecture does: it arrives as a list,
-# and services/svc_lib_qpm/drivers/qrmi_driver.py unwraps it before handing it
-# to qhw-iqm.
 ARG QRMI_REPO=https://github.com/qiskit-community/qrmi.git
-ARG QRMI_VERSION=0.24.4
+ARG QRMI_VERSION=0.26.0
 ARG QRMI_PREFIX=/opt/qfw/qrmi
-ARG QRMI_SPANK_REPO=https://github.com/qiskit-community/spank-plugins.git
-ARG QRMI_SPANK_REF=0.11.0
 RUN set -ex \
     && git clone --depth=1 --branch "${QRMI_VERSION}" "${QRMI_REPO}" /tmp/qrmi \
     && cd /tmp/qrmi \
@@ -336,17 +307,7 @@ RUN set -ex \
     && cp target/release/libqrmi.so "${QRMI_PREFIX}/lib/" \
     && (cp target/release/libqrmi.a "${QRMI_PREFIX}/lib/" 2>/dev/null || true) \
     && cp qrmi.h "${QRMI_PREFIX}/include/" \
-    && git clone --depth=1 --branch "${QRMI_SPANK_REF}" \
-        "${QRMI_SPANK_REPO}" /tmp/spank-plugins \
-    && cd /tmp/spank-plugins/plugins/spank_qrmi \
-    && cmake -S . -B build -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DQRMI_ROOT=/tmp/qrmi \
-    && cmake --build build \
-    && install -d /usr/lib64/slurm \
-    && find build -maxdepth 3 -name '*.so' -exec \
-        install -m 0755 {} /usr/lib64/slurm/ \; \
-    && rm -rf /tmp/qrmi /tmp/spank-plugins
+    && rm -rf /tmp/qrmi
 
 # Obtain QFw solely as the versioned source for the independent simulator
 # builders and the official QFw installation. QFw's CMake install does not
@@ -357,8 +318,10 @@ RUN set -ex \
         clone "${QFW_REPOSITORY}" "${QFW_IMAGE_SOURCE}" \
     && git -C "${QFW_IMAGE_SOURCE}" fetch origin "${QFW_REF}" \
     && git -C "${QFW_IMAGE_SOURCE}" switch --detach FETCH_HEAD \
-    && test "$(git -C "${QFW_IMAGE_SOURCE}" rev-parse HEAD)" = \
-        "${QFW_SOURCE_REVISION}" \
+    && if [ -n "${QFW_SOURCE_REVISION}" ]; then \
+        test "$(git -C "${QFW_IMAGE_SOURCE}" rev-parse HEAD)" = \
+            "${QFW_SOURCE_REVISION}"; \
+       fi \
     && if [ -n "${QFW_DEFW_REPOSITORY}" ]; then \
         git -C "${QFW_IMAGE_SOURCE}" config submodule.DEFw.url \
             "${QFW_DEFW_REPOSITORY}"; \
@@ -385,29 +348,64 @@ RUN set -ex \
     && test -x "${TNQVM_PREFIX}/bin/circuit_runner.tnqvm" \
     && test -f "${TNQVM_PREFIX}/xacc/plugins/libtnqvm.so"
 
-# The shim's QRMI/QDMI dependencies. Keep these in step with do_qfw_build.sh,
-# which installs the same packages for the developer build. The two lists
-# drifted once already, and the image kept building without error while its
-# QDMI leg could not import.
-#
-# mqt-core 3.9.2: services/svc_lib_qpm/drivers/qdmi_driver.py imports
-# mqt.core.qdmi.driver, which does not exist before 3.9.
-#
-# iqm-qdmi>=1.4 without the [qiskit] extra, as do_qfw_build.sh does. The shim
-# never imports iqm.qdmi.qiskit, and Qiskit already comes from
-# setup/requirements.txt. Combined with an older mqt-core pin, that extra is
-# also what let pip settle on iqm-qdmi 1.2.0.
+# SWIG 4.3 or newer: DEFw's typemaps use $isvoid, a SWIG 4.3 variable that
+# Ubuntu noble's swig4.0 package (4.2.0) leaves unexpanded, which then fails
+# to compile. Rocky 10 ships 4.3, which is why the Slurm image never hit it.
+# Built from source into /usr/local; the distro package is deliberately not
+# kept, because CMake's FindSWIG tries the name swig4.0 before swig and
+# would pick the old one regardless of PATH order. This step sits just
+# before the QFw build so the cached simulator layers above stay valid.
+ARG SWIG_VERSION=4.3.1
 RUN set -ex \
-    && python3 -m venv "${QFW_IMAGE_VENV}" \
-    && "${QFW_IMAGE_VENV}/bin/python" -m pip install --upgrade \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends libpcre2-dev \
+    && apt-get remove -y swig swig4.0 \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /tmp/swig.tar.gz \
+        "https://github.com/swig/swig/archive/refs/tags/v${SWIG_VERSION}.tar.gz" \
+    && mkdir -p /tmp/swig \
+    && tar --no-same-owner -xzf /tmp/swig.tar.gz -C /tmp/swig --strip-components=1 \
+    && cd /tmp/swig \
+    && ./autogen.sh \
+    && ./configure --prefix=/usr/local \
+    && make -j"$(nproc)" \
+    && make install \
+    && rm -rf /tmp/swig /tmp/swig.tar.gz \
+    && swig -version | grep -q "SWIG Version ${SWIG_VERSION}" \
+    && test ! -e /usr/bin/swig4.0
+
+
+# The shim's QRMI/QDMI dependencies, taken from QFw's own shared pin files
+# (setup/qdmi-requirements.txt, setup/overrides.txt) as the Slurm variant now
+# does, so the image and do_qfw_build.sh's developer build stay in step by
+# construction. The hardcoded iqm-qdmi/mqt-core/jsonschema pins this replaces
+# had already drifted from QFw main (its qdmi-requirements.txt asks for
+# mqt-core 4.2.1 against the old 3.9.2 here). The Pulser frontend's
+# requirements resolve in the same invocation when the QFw ref has them.
+# uv rather than pip because the install passes setup/overrides.txt as
+# --override, which pip has no equivalent for; the file must exist even when
+# it lists nothing.
+#
+# DEFw finds libfabric through pkg-config. Without libfabric's .pc file on
+# the search path it still builds, as a TCP-only transport, so the ldd check
+# makes sure the installed library links libfabric.
+COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /uvx /usr/local/bin/
+RUN set -ex \
+    && uv venv --python python3 "${QFW_IMAGE_VENV}" \
+    && uv pip install --python "${QFW_IMAGE_VENV}" --upgrade \
         pip setuptools wheel \
-    && "${QFW_IMAGE_VENV}/bin/python" -m pip install \
+    && pulser_requirements= \
+    && if [ -f "${QFW_IMAGE_SOURCE}/setup/pulser-requirements.txt" ]; then \
+        pulser_requirements="-r ${QFW_IMAGE_SOURCE}/setup/pulser-requirements.txt"; \
+    fi \
+    && uv pip install --python "${QFW_IMAGE_VENV}" \
         -r "${QFW_IMAGE_SOURCE}/setup/build-requirements.txt" \
         -r "${QFW_IMAGE_SOURCE}/setup/requirements.txt" \
         "qrmi==${QRMI_VERSION}" \
-        'iqm-qdmi>=1.4' \
-        'mqt-core==3.9.2' \
-        'jsonschema>=4' \
+        -r "${QFW_IMAGE_SOURCE}/setup/qdmi-requirements.txt" \
+        ${pulser_requirements} \
+        --override "${QFW_IMAGE_SOURCE}/setup/overrides.txt" \
+    && export PKG_CONFIG_PATH="${LIBFABRIC_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH}" \
     && PATH="${QFW_IMAGE_VENV}/bin:${PATH}" cmake \
         -S "${QFW_IMAGE_SOURCE}" \
         -B "${QFW_IMAGE_BUILD}" \
@@ -418,137 +416,91 @@ RUN set -ex \
         --parallel "${QFW_BUILD_JOBS}" \
     && cmake --install "${QFW_IMAGE_BUILD}" \
     && test -x "${QFW_IMAGE_PREFIX}/bin/qfw-activate" \
+    && ldd "${QFW_IMAGE_PREFIX}/lib/libdefw.so" | grep -q libfabric \
     && rm -rf "${QFW_IMAGE_SOURCE}" "${QFW_IMAGE_BUILD}" \
         "${SIMULATOR_WORK_ROOT}"
-
-ARG QFW_SLURM_SOURCE_REVISION
-RUN set -ex \
-    && git clone "${QFW_SLURM_REPOSITORY}" "${QFW_SLURM_SOURCE}" \
-    && git -C "${QFW_SLURM_SOURCE}" fetch origin "${QFW_SLURM_REF}" \
-    && git -C "${QFW_SLURM_SOURCE}" switch --detach FETCH_HEAD \
-    && test "$(git -C "${QFW_SLURM_SOURCE}" rev-parse HEAD)" = \
-        "${QFW_SLURM_SOURCE_REVISION}" \
-    && "${QFW_IMAGE_VENV}/bin/python" -m pip install \
-        --no-build-isolation "${QFW_SLURM_SOURCE}" pytest \
-    && cmake -S "${QFW_SLURM_SOURCE}" -B "${QFW_SLURM_BUILD}" \
-        -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-        -DCMAKE_INSTALL_PREFIX="${QFW_SLURM_PREFIX}" \
-        -DPython3_EXECUTABLE="${QFW_IMAGE_VENV}/bin/python" \
-    && cmake --build "${QFW_SLURM_BUILD}" \
-        --parallel "${QFW_BUILD_JOBS}" \
-    && install -d -o munge -g munge -m 0700 /etc/munge /var/log/munge \
-    && install -d -o munge -g munge -m 0755 /run/munge \
-    && dd if=/dev/urandom of=/etc/munge/munge.key bs=1024 count=1 \
-        status=none \
-    && chown munge:munge /etc/munge/munge.key \
-    && chmod 0400 /etc/munge/munge.key \
-    && gosu munge /usr/sbin/munged \
-    && ctest --test-dir "${QFW_SLURM_BUILD}" --output-on-failure \
-    && pkill -u munge munged \
-    && rm -f /etc/munge/munge.key /run/munge/munge.pid \
-        /run/munge/munge.socket.2 \
-    && cmake --install "${QFW_SLURM_BUILD}" \
-    && install -d -m 0755 /usr/local/share/man \
-    && cp -a "${QFW_SLURM_PREFIX}/share/man/." /usr/local/share/man/ \
-    && install -o root -g root -m 0755 \
-        "${QFW_SLURM_PREFIX}/lib64/slurm/spank_quantum.so" \
-        /usr/lib64/slurm/spank_quantum.so \
-    && test -x "${QFW_SLURM_PREFIX}/bin/qfw-slurm-driver" \
-    && test -x /usr/lib64/slurm/spank_quantum.so \
-    && test -x "${QFW_SLURM_PREFIX}/libexec/qfw-slurm/qfw-slurm-bb" \
-    && test -f "${QFW_SLURM_PREFIX}/share/licenses/qfw-slurm/LICENSE" \
-    && test -f "${QFW_SLURM_PREFIX}/share/man/man7/qfw-slurm.7" \
-    && test -f "${QFW_SLURM_PREFIX}/share/man/man8/qfw-slurm-gateway.8" \
-    && test -f "${QFW_SLURM_PREFIX}/share/man/man1/qfw-sinfo.1" \
-    && test -f "${QFW_SLURM_PREFIX}/share/man/man1/qfw-squeue.1" \
-    && test -f "${QFW_SLURM_PREFIX}/share/qfw-slurm/config/plugin.conf.example" \
-    && "${QFW_IMAGE_VENV}/bin/python" -c \
-        'import qfw_slurm_gateway, qfw_slurm_inspect' \
-    && test -x "${QFW_IMAGE_VENV}/bin/qfw-sinfo" \
-    && test -x "${QFW_IMAGE_VENV}/bin/qfw-squeue" \
-    && rm -rf "${QFW_SLURM_SOURCE}" "${QFW_SLURM_BUILD}"
 
 ENV QFW_IMAGE_PREFIX=${QFW_IMAGE_PREFIX} \
     QFW_IMAGE_VENV=${QFW_IMAGE_VENV} \
     QFW_PREFIX=${QFW_IMAGE_PREFIX} \
     QFW_VENV=${QFW_IMAGE_VENV} \
-    QFW_SLURM_PREFIX=${QFW_SLURM_PREFIX} \
     NWQSIM_PREFIX=${NWQSIM_PREFIX} \
     TNQVM_PREFIX=${TNQVM_PREFIX} \
     QRMI_PREFIX=${QRMI_PREFIX} \
     QRMI_VERSION=${QRMI_VERSION} \
-    MODULEPATH=/etc/modulefiles:/usr/share/Modules/modulefiles:/usr/share/modulefiles \
+    MODULEPATH=/etc/modulefiles:/usr/share/modules/modulefiles \
     LD_LIBRARY_PATH=${OMPI_PREFIX}/lib:${OMPI_PREFIX}/lib64:${QRMI_PREFIX}/lib:${LD_LIBRARY_PATH}
 
 COPY modulefiles /etc/modulefiles
-RUN set -ex \
-    && env -i PATH=/usr/share/Modules/bin:/usr/bin:/bin \
-        MODULEPATH=/etc/modulefiles:/usr/share/Modules/modulefiles \
-        modulecmd sh load libfabric openmpi nwqsim \
-        >/tmp/qfw-simulator-environment.sh \
-    && . /tmp/qfw-simulator-environment.sh \
+# Ubuntu's environment-modules ships its shell init under /usr/share/modules
+# and takes its default MODULEPATH from /etc/environment-modules/modulespath.
+# Register /etc/modulefiles there so login shells and the modules init see
+# the QFw modulefiles without the image ENV (ssh sessions do not get ENV).
+RUN echo /etc/modulefiles >> /etc/environment-modules/modulespath \
+    && bash -ex -c '. /usr/share/modules/init/bash \
+    && module load libfabric openmpi nwqsim \
     && command -v prte \
     && command -v pterm \
-    && command -v circuit_runner.nwqsim \
-    && rm -f /tmp/qfw-simulator-environment.sh
+    && command -v circuit_runner.nwqsim'
 
-# TJN: Add a basic cgroup.conf b/c appears to be needed now
-COPY cgroup.conf /etc/slurm/cgroup.conf
+# Flux system-instance configuration. docker-compose.yml bind-mounts the
+# repository copy of flux/conf.d over this directory, so the baked copy only
+# matters when the image is run outside this compose file. The CURVE
+# certificate is generated at first start by docker-entrypoint.sh into the
+# flux_system volume, never baked into the image.
+COPY flux/conf.d /etc/flux/system/conf.d
+RUN set -ex \
+    && install -d -m 0700 /etc/flux/system/shared \
+    && install -d -m 0755 /run/flux \
+    && install -d -m 0700 /var/lib/flux \
+    && printf 'export FLUX_URI=local:///run/flux/local\nexport FLUX_MODULE_PATH_PREPEND=/usr/local/lib/flux/modules\nexport QFW_DEVICE_ACCESS_CFG="${HOME}/.qfw/device-access.yaml"\n' \
+        > /etc/profile.d/qfw-flux.sh \
+    && python3 -c 'import glob, tomllib; [tomllib.load(open(p, "rb")) for p in glob.glob("/etc/flux/system/conf.d/*.toml")]' \
+    && flux version
 
-COPY slurm.conf /etc/slurm/slurm.conf
-COPY slurmdbd.conf /etc/slurm/slurmdbd.conf
-COPY rest.conf /etc/slurm/rest.conf
-COPY gres.conf /etc/slurm/gres.conf
-COPY config/qfw-slurm/burst_buffer.conf /etc/slurm/burst_buffer.conf
-COPY config/qfw-slurm/burst-buffer.lua.conf /etc/openqse/qfw-slurm/burst-buffer.lua.conf
-COPY config/qfw-slurm/resources.lua /etc/openqse/qfw-slurm/resources.lua
-COPY config/qfw-slurm/plugin.conf /etc/openqse/qfw-slurm/plugin.conf
-COPY config/qfw-slurm/gateway.yaml /etc/openqse/qfw-slurm/gateway.yaml
-COPY config/qfw-slurm/plugstack.conf /etc/slurm/plugstack.conf
-RUN set -x \
-    && groupadd -r qfw-slurm \
-    && useradd -r -g qfw-slurm -d /var/lib/qfw-slurm-gateway \
-        -s /sbin/nologin qfw-slurm \
-    && install -o root -g root -m 0644 \
-        "${QFW_SLURM_PREFIX}/share/qfw-slurm/slurm/job_submit.lua" \
-        /etc/slurm/job_submit.lua \
-    && install -o root -g root -m 0644 \
-        "${QFW_SLURM_PREFIX}/share/qfw-slurm/slurm/burst_buffer.lua" \
-        /etc/slurm/burst_buffer.lua \
-    && openssl rand -hex 32 > /etc/slurm/jwt.key \
-    && chown slurm:slurm /etc/slurm/slurm.conf \
-    && chown slurm:slurm /etc/slurm/jwt.key \
-    && chown slurm:slurm /etc/slurm/rest.conf \
-    && chown slurm:slurm /etc/slurm/gres.conf \
-    && chown slurm:slurm /etc/slurm/slurmdbd.conf \
-    && chown root:root /etc/slurm/job_submit.lua \
-        /etc/slurm/burst_buffer.lua /etc/slurm/burst_buffer.conf \
-        /etc/slurm/plugstack.conf /etc/openqse/qfw-slurm/resources.lua \
-        /etc/openqse/qfw-slurm/burst-buffer.lua.conf \
-    && chown root:slurm /etc/openqse/qfw-slurm/plugin.conf \
-    && chown root:qfw-slurm /etc/openqse/qfw-slurm/gateway.yaml \
-    && chmod 0644 /etc/slurm/job_submit.lua /etc/slurm/burst_buffer.lua \
-        /etc/slurm/burst_buffer.conf /etc/slurm/plugstack.conf \
-        /etc/openqse/qfw-slurm/resources.lua \
-    && chmod 0640 /etc/openqse/qfw-slurm/plugin.conf \
-        /etc/openqse/qfw-slurm/gateway.yaml \
-    && chmod 600 /etc/slurm/jwt.key \
-    && chmod 600 /etc/slurm/slurmdbd.conf \
-    && test -x /usr/lib64/slurm/job_submit_lua.so \
-    && test -x /usr/lib64/slurm/burst_buffer_lua.so \
-    && test -x /usr/lib64/slurm/spank_quantum.so \
-    && test -f /etc/slurm/job_submit.lua \
-    && test -f /etc/slurm/burst_buffer.lua \
-    && test -f /etc/openqse/qfw-slurm/plugin.conf
+# Site drop-ins for flux-core, both also bind-mounted by docker-compose.yml so
+# an edit applies on recreate without a rebuild:
+# - flux-core brings named queues up stopped, and nothing in rc1 starts them.
+#   The rc1.d task starts every configured queue on rank 0 at broker boot.
+# - The job shell's cpu-affinity plugin fails on the synthetic core ids R
+#   carries (noverify); the lua.d file defaults it to off.
+COPY flux/modprobe/rc1.d/qfw-start-queues.py /etc/flux/modprobe/rc1.d/qfw-start-queues.py
+COPY flux/shell/lua.d/qfw-cpu-affinity.lua /etc/flux/shell/lua.d/qfw-cpu-affinity.lua
+# The QFw service plane as a Python broker module. The module lives in this
+# cluster's own module directory, found through FLUX_MODULE_PATH_PREPEND
+# (set below for the broker and every shell) rather than in flux-core's
+# /usr/lib/flux/modules; its modprobe description and the rc1 drop-in that
+# loads it go in the documented site directory /etc/flux/modprobe. The
+# launch agent lets a QPM's PRTE DVM start its daemons with flux exec.
+COPY flux/modules/qfw-service.py /usr/local/lib/flux/modules/qfw-service.py
+COPY flux/modprobe/modprobe.d/qfw.toml /etc/flux/modprobe/modprobe.d/qfw.toml
+COPY flux/modprobe/rc1.d/qfw-service-load.py /etc/flux/modprobe/rc1.d/qfw-service-load.py
+COPY flux/flux-launch-agent /usr/local/libexec/flux-qfw-cluster/flux-launch-agent
+ENV FLUX_MODULE_PATH_PREPEND=/usr/local/lib/flux/modules
+RUN python3 -m py_compile /etc/flux/modprobe/rc1.d/qfw-start-queues.py \
+        /etc/flux/modprobe/rc1.d/qfw-service-load.py /usr/local/lib/flux/modules/qfw-service.py \
+    && rm -rf /etc/flux/modprobe/rc1.d/__pycache__ /usr/local/lib/flux/modules/__pycache__ \
+    && chmod 0755 /usr/local/libexec/flux-qfw-cluster/flux-launch-agent \
+    && bash -n /usr/local/libexec/flux-qfw-cluster/flux-launch-agent
 
-RUN set -x \
-    &&  useradd -r -g users --uid=1010 -m -c "Solomon Grundy" sgrundy
+# Every shell inside a container, login or not, talks to the local broker.
+ENV FLUX_URI=local:///run/flux/local
+
+# The QFw site configuration. It names no credentials: device access and
+# keys are per user, under ~/.qfw, which tools/provision-qfw-cluster.sh seeds
+# from config/ for the test users and root (0600, never overwritten).
+COPY config/site.yaml /etc/openqse/qfw/site.yaml
+RUN chmod 0755 /etc/openqse/qfw && chmod 0644 /etc/openqse/qfw/site.yaml
 
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY flux/generate-scheduling.py /usr/local/libexec/flux-qfw-cluster/generate-scheduling.py
 COPY tools/qfw-site-services /usr/local/sbin/qfw-site-services
 COPY man/man8/qfw-site-services.8 /usr/local/share/man/man8/qfw-site-services.8
-RUN chmod 0755 /usr/local/sbin/qfw-site-services \
-    && chmod 0644 /usr/local/share/man/man8/qfw-site-services.8
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/sbin/qfw-site-services \
+        /usr/local/libexec/flux-qfw-cluster/generate-scheduling.py \
+    && chmod 0644 /usr/local/share/man/man8/qfw-site-services.8 \
+    && /usr/local/libexec/flux-qfw-cluster/generate-scheduling.py --help >/dev/null \
+    && flux R parse-config /etc/flux/system/conf.d/system.toml >/dev/null
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
-CMD ["slurmdbd"]
+CMD ["flux-lead"]

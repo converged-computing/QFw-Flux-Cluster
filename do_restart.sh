@@ -48,6 +48,8 @@ if ${DRY_RUN}; then
     printf '  %q' "${COMPOSE[@]}"
     if ${FORCE_RECREATE}; then
         printf ' %q %q %q\n' up -d --force-recreate
+        echo "  wait for: flux resource list to succeed in flux-lead"
+        echo "  ./tools/provision-qfw-cluster.sh"
     else
         printf ' %q\n' restart
     fi
@@ -58,6 +60,14 @@ set -xe
 
 if ${FORCE_RECREATE}; then
     "${COMPOSE[@]}" up -d --force-recreate
+    # Recreated containers start from the image again: the test users and
+    # the site configuration under /etc/openqse/qfw live in the container's
+    # writable layer, not in a volume, so provision them as do_startup.sh does.
+    until docker exec flux-lead flux resource list >/dev/null 2>&1; do
+        echo "Waiting on Flux..."
+        sleep 2
+    done
+    "${SCRIPT_DIR}/tools/provision-qfw-cluster.sh"
 else
     "${COMPOSE[@]}" restart
 fi

@@ -5,7 +5,7 @@ usage() {
 Usage: $(basename "$0") [--dry-run] [--user USER] [container]
 
 Arguments:
-  container   Container name to enter. Default: slurmctld
+  container   Container name to enter. Default: flux-lead
 
 Options:
   --dry-run   Print the docker exec command without running it
@@ -16,7 +16,7 @@ EOF
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 USER_FILE="${SCRIPT_DIR}/config/qfw-users.conf"
 DRY_RUN=false
-TARGET="slurmctld"
+TARGET="flux-lead"
 LOGIN_USER="root"
 
 while [ "$#" -gt 0 ]; do
@@ -39,7 +39,7 @@ while [ "$#" -gt 0 ]; do
             exit 0
             ;;
         *)
-            if [ "${TARGET}" != "slurmctld" ]; then
+            if [ "${TARGET}" != "flux-lead" ]; then
                 echo "Too many arguments: $1" >&2
                 usage >&2
                 exit 1

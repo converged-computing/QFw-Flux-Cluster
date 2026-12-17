@@ -1,0 +1,86 @@
+# Flux system-instance configuration for the QFw Flux cluster.
+#
+# The Dockerfile bakes this directory into the image at
+# /etc/flux/system/conf.d, and docker-compose.yml bind-mounts the repository
+# copy over it, so edits here take effect after ./do_restart.sh without an
+# image rebuild. Every broker (flux-lead and all nodes) reads the same file
+# and derives its rank from the position of its hostname in [bootstrap.hosts].
+#
+# Reference: flux-config-bootstrap(5), flux-config-resource(5),
+# flux-config-queues(5), flux-config-policy(5), flux-config-access(5).
+
+[bootstrap]
+# Shared CURVE certificate. flux-lead generates it on first start into the
+# flux_system named volume (see docker-entrypoint.sh); the nodes wait for it.
+curve_cert = "/etc/flux/system/shared/curve.cert"
+
+default_port = 8050
+# Containers on the compose bridge network have a single interface, eth0.
+default_bind = "tcp://eth0:%p"
+default_connect = "tcp://%h:%p"
+
+# Rank order. flux-lead is rank 0 and takes the role slurmctld had: it runs
+# the scheduler and job manager, and the QFw service plane (directory
+# service and QPM daemons, see qfw.toml) as children of its broker. It is
+# excluded from scheduling below, as slurmctld was not a compute node.
+# Hostnames must match the service names in docker-compose.yml.
+hosts = [
+    { host = "flux-lead" },
+    { host = "c[1-8]" },
+]
+
+# The nodes: what slurm.conf's NodeName lines declared. flux-core builds R
+# from these tables itself (flux-config-resource(5)). Docker limits each
+# container to the cores declared here while hwloc may still see the
+# physical host, so R is not verified against the hardware (noverify below).
+# There are no dedicated service nodes: nothing persistent runs anywhere
+# but rank 0, and simulator work belongs inside the job that uses it.
+[[resource.config]]
+hosts = "flux-lead,c[1-8]"
+cores = "0-3"
+
+[[resource.config]]
+hosts = "c[1-8]"
+properties = ["normal"]
+
+[resource]
+# The QPM device vertices are not Flux config: flux-lead generates the RFC 20
+# scheduling key at every start (flux/generate-scheduling.py: the R flux-core
+# derives from the tables above, plus one qdevice_<service_id> -> qpu[count]
+# subtree per QPM, plain JGF from flux-qfw), and scheduling.toml in this directory
+# points the broker at that file. flux-lead is excluded from scheduling, as
+# slurmctld was.
+noverify = true
+exclude = "flux-lead"
+
+# Fluxion. Installed with sysconfdir=/etc, flux-sched registers itself with
+# modprobe at priority 500, so it replaces sched-simple at broker start
+# without any rc changes. The default module argument
+# load-allowlist=node,core,gpu does not apply to the JGF reader that consumes
+# the scheduling key of R, so the device vertices are kept.
+[sched-fluxion-resource]
+match-format = "rv1"
+
+[sched-fluxion-qmanager]
+# coschedule is backfill plus the hold used for session-based devices (a
+# held job keeps its footprint reserved until released). Ordinary hybrid
+# jobs need no hold; the policy costs them nothing.
+queue-policy = "coschedule"
+
+# One queue, `normal`, covering c1-c8: the Slurm variant's `qfw-services`
+# partition of dedicated service hosts is gone with the service hosts.
+# flux-core brings named queues up stopped; the rc1 drop-in
+# flux/modprobe/rc1.d/qfw-start-queues.py starts them at boot.
+[queues.normal]
+requires = ["normal"]
+
+[policy]
+jobspec.defaults.system.queue = "normal"
+jobspec.defaults.system.duration = "5d"
+
+[access]
+# The brokers run as root, so root is the instance owner. Guests (user-a,
+# user-b, user-c) may connect and query the instance; see the README for what
+# guest job execution would additionally require.
+allow-guest-user = true
+allow-root-owner = true

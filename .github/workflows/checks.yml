@@ -1,0 +1,101 @@
+name: checks
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  offline-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Use the runner's system python3 (ubuntu-latest ships 3.12, which has
+      # tomllib built in) rather than actions/setup-python, so that
+      # `apt-get install python3-yaml` lands in the same interpreter.
+      - name: Install python YAML support
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-yaml
+
+      - name: bash -n syntax check on all shell entry points
+        run: |
+          set -e
+          for f in do_*.sh docker-entrypoint.sh tools/* test_scripts/*.sh; do
+            echo "checking $f"
+            bash -n "$f"
+          done
+
+      - name: Validate docker-compose*.yml YAML
+        run: |
+          python3 - <<'PY'
+          import glob
+          import sys
+          import yaml
+
+          files = sorted(glob.glob("docker-compose*.yml"))
+          assert files, "no docker-compose*.yml files found"
+          for path in files:
+              with open(path, encoding="utf-8") as stream:
+                  yaml.safe_load(stream)
+              print(f"ok: {path}")
+          PY
+
+      - name: Validate flux TOML config
+        run: |
+          python3 - <<'PY'
+          import tomllib
+
+          for path in ["flux/conf.d/system.toml", "flux/conf.d/scheduling.toml",
+                       "flux/conf.d/qfw.toml", "flux/modprobe/modprobe.d/qfw.toml"]:
+              with open(path, "rb") as stream:
+                  tomllib.load(stream)
+              print(f"ok: {path}")
+          PY
+
+      - name: Byte-compile the generator, the broker module, and the rc1 drop-ins
+        run: |
+          python3 -m py_compile flux/generate-scheduling.py flux/modules/qfw-service.py \
+            flux/modprobe/rc1.d/qfw-start-queues.py flux/modprobe/rc1.d/qfw-service-load.py \
+            tools/qfw-site-services
+
+      # A real (non-dry-run) ./do_configure.sh writes qfw-install.env, which
+      # do_startup.sh (even with --dry-run) requires to exist. Run it once,
+      # up front, so the --dry-run steps below and the final compose config
+      # check all have it.
+      - name: do_configure.sh (real, writes qfw-install.env)
+        run: ./do_configure.sh
+
+      - name: do_configure.sh --dry-run
+        run: ./do_configure.sh --dry-run
+
+      - name: do_build.sh --dry-run
+        run: ./do_build.sh --dry-run
+
+      - name: do_startup.sh --dry-run
+        run: ./do_startup.sh --dry-run
+
+      - name: do_demo.sh --dry-run
+        run: ./do_demo.sh --dry-run
+
+      - name: test_qfw_service_topology.sh
+        run: bash test_scripts/test_qfw_service_topology.sh
+
+      - name: test_qfw_site_services.sh
+        run: bash test_scripts/test_qfw_site_services.sh
+
+      - name: docker compose config validation
+        run: docker compose --env-file qfw-install.env config -q
+
+  # The qfw-service broker module and its client against stub QFw managers,
+  # in a single-broker instance; needs flux-core, so it runs in the base image.
+  broker-module:
+    runs-on: ubuntu-latest
+    container:
+      image: fluxrm/flux-core:noble
+      options: --user root
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: test_qfw_service_module.sh
+        run: bash test_scripts/test_qfw_service_module.sh

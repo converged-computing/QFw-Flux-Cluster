@@ -37,13 +37,13 @@ if [ ! -f "${ENV_FILE}" ]; then
     exit 1
 fi
 
-wait_for_slurmdbd_ready() {
+wait_for_flux_ready() {
    while true; do
-    if docker exec slurmdbd /usr/bin/sacctmgr --immediate list cluster >/dev/null 2>&1 ; then
-        echo "SlurmDBD ready!"
+    if docker exec flux-lead flux resource list >/dev/null 2>&1 ; then
+        echo "Flux ready!"
         break
     else
-        echo "Waiting on SlurmDBD..."
+        echo "Waiting on Flux..."
         sleep 2
     fi
    done
@@ -59,11 +59,9 @@ if ${DRY_RUN}; then
     echo "Would run startup sequence:"
     printf '  %q' "${COMPOSE[@]}"
     printf ' %q %q\n' up -d
-    echo "  wait for: sacctmgr --immediate list cluster to succeed in slurmdbd"
-    echo "  sleep 5"
-    echo "  ./register_cluster.sh"
-    echo "  wait for: sacctmgr --immediate list cluster to succeed in slurmdbd"
+    echo "  wait for: flux resource list to succeed in flux-lead"
     echo "  ./tools/provision-qfw-cluster.sh"
+    echo "  docker exec flux-lead flux resource list"
     exit 0
 fi
 
@@ -78,12 +76,8 @@ install -d -m 0755 "${QFW_CONTAINER_BASE}/home"
 
 "${COMPOSE[@]}" up -d
 
-wait_for_slurmdbd_ready
+wait_for_flux_ready
 
-sleep 5
+"${SCRIPT_DIR}/tools/provision-qfw-cluster.sh"
 
-./register_cluster.sh
-
-wait_for_slurmdbd_ready
-
-./tools/provision-qfw-cluster.sh
+docker exec flux-lead flux resource list

@@ -1,456 +1,144 @@
-x-slurmd-resources: &slurmd-resources
+# QFw Flux cluster.
+#
+# One image, nine brokers. flux-lead is rank 0 (the role slurmctld had) and
+# also runs the QFw service plane (directory service and QPM daemons) as
+# children of its broker; c1..c8 are compute node brokers in the same Flux
+# system instance. Rank order and node properties live in
+# flux/conf.d/system.toml, which is bind-mounted into every container so
+# edits take effect after ./do_restart.sh.
+#
+# There is no database, accounting daemon, or REST daemon: Flux keeps job
+# state in the rank 0 broker's content store. Fluxion (flux-sched, the
+# coschedule branch) schedules, and each QFw QPM is a device vertex in its
+# graph; see flux/generate-scheduling.py and the flux-qfw plugins in the image.
+
+x-node-resources: &node-resources
   cpus: 4
   cpuset: "0-3"
   mem_limit: 6g
 
-services:
-  mysql:
-    image: mariadb:10.11
-    hostname: mysql
-    container_name: mysql
-    environment:
-      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
-      MYSQL_DATABASE: slurm_acct_db
-      MYSQL_USER: slurm
-      MYSQL_PASSWORD: password
-    volumes:
-      - var_lib_mysql:/var/lib/mysql
-    networks:
-      - slurm-network
+# Every broker container shares these mounts. root_ssh keeps root-to-root ssh
+# between containers as a fallback launcher for PRTE (flux exec is the default); flux_system carries
+# what flux-lead generates on start (the CURVE certificate, once, and the
+# scheduling graph with the QPM device vertices, every time); flux_jobdir is
+# a scratch space for job output visible on every node. conf.d and the two
+# flux-core drop-ins (queue start at boot, cpu-affinity off) are bind-mounted
+# from the repository so edits apply after ./do_restart.sh.
+x-flux-volumes: &flux-volumes
+  - root_ssh:/root/.ssh
+  - flux_system:/etc/flux/system/shared
+  - flux_jobdir:/data
+  - ./flux/conf.d:/etc/flux/system/conf.d:ro,z
+  - ./docker-entrypoint.sh:/usr/local/bin/docker-entrypoint.sh:ro,z
+  - ./flux/generate-scheduling.py:/usr/local/libexec/flux-qfw-cluster/generate-scheduling.py:ro,z
+  - ./flux/modprobe/rc1.d/qfw-start-queues.py:/etc/flux/modprobe/rc1.d/qfw-start-queues.py:ro,z
+  - ./flux/modules:/usr/local/lib/flux/modules:ro,z
+  - ./flux/flux-launch-agent:/usr/local/libexec/flux-qfw-cluster/flux-launch-agent:ro,z
+  - ./flux/modprobe/modprobe.d/qfw.toml:/etc/flux/modprobe/modprobe.d/qfw.toml:ro,z
+  - ./flux/modprobe/rc1.d/qfw-service-load.py:/etc/flux/modprobe/rc1.d/qfw-service-load.py:ro,z
+  - ./flux/shell/lua.d/qfw-cpu-affinity.lua:/etc/flux/shell/lua.d/qfw-cpu-affinity.lua:ro,z
+  - ./shared-dir:/mnt:z
+  - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
+  - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
 
-  slurmdbd:
+# Where the qfw-service broker module lives (bind-mounted above). The image
+# sets this too; setting it here as well means a container from an older
+# image still finds the module.
+x-flux-environment: &flux-environment
+  FLUX_MODULE_PATH_PREPEND: /usr/local/lib/flux/modules
+
+x-flux-node: &flux-node
+  <<: *node-resources
+  image: ${IMAGE_NAME}:${IMAGE_TAG}
+  init: true
+  command: ["flux-node"]
+  environment: *flux-environment
+  volumes: *flux-volumes
+  expose:
+    - "8050"
+  depends_on:
+    - flux-lead
+  networks:
+    - flux-network
+
+services:
+  flux-lead:
     image: ${IMAGE_NAME}:${IMAGE_TAG}
     init: true
     build:
       context: .
       args:
-        SLURM_TAG: ${SLURM_TAG}
+        FLUX_BASE_IMAGE: ${FLUX_BASE_IMAGE:-fluxrm/flux-core:noble}
+        FLUX_SCHED_REPOSITORY: ${FLUX_SCHED_REPOSITORY:-https://github.com/vsoch/flux-sched.git}
+        FLUX_SCHED_REF: ${FLUX_SCHED_REF:-add-hold}
+        FLUX_QFW_REPOSITORY: ${FLUX_QFW_REPOSITORY:-https://github.com/converged-computing/flux-qfw.git}
+        FLUX_QFW_REF: ${FLUX_QFW_REF:-main}
         QFW_BUILD_JOBS: ${QFW_BUILD_JOBS:-4}
         QFW_REPOSITORY: ${QFW_REPOSITORY:-https://github.com/openQSE/QFw.git}
         QFW_REF: ${QFW_REF:-main}
-        QFW_SLURM_REPOSITORY: ${QFW_SLURM_REPOSITORY:-https://github.com/openQSE/qfw-slurm.git}
-        QFW_SLURM_REF: ${QFW_SLURM_REF:-main}
-    command: ["slurmdbd"]
-    container_name: slurmdbd
-    hostname: slurmdbd
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - var_log_slurm:/var/log/slurm
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
+    command: ["flux-lead"]
+    container_name: flux-lead
+    hostname: flux-lead
+    environment:
+      <<: *flux-environment
+      # Optional overrides for flux/generate-scheduling.py, from .env or the
+      # shell: the QPM list (QFW_QPUS="nwqsim=1:32 fake-iqm=2:20"), the racks
+      # (QFW_RACKS="c[1-4] flux-lead,c[5-8]"), sockets per node (0: none,
+      # which plain flux-core requests need; see the generator).
+      QFW_QPUS: ${QFW_QPUS:-}
+      QFW_RACKS: ${QFW_RACKS:-}
+      QFW_SOCKETS_PER_NODE: ${QFW_SOCKETS_PER_NODE:-0}
+    volumes: *flux-volumes
     expose:
-      - "6819"
-    depends_on:
-      - mysql
+      - "8050"
     networks:
-      - slurm-network
-
-  slurmctld:
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmctld"]
-    container_name: slurmctld
-    hostname: slurmctld
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-      # Shim live-edit overlay: the new parallel bifurcation service plus its
-      # service-registry entry. Native svc_iqm_qpm is unchanged, so it needs
-      # no overlay. (Targeted mounts avoid shadowing image-built artifacts.)
-    expose:
-      - "6817"
-    depends_on:
-      - "slurmdbd"
-    networks:
-      - slurm-network
-
-  slurmrestd:
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmrestd"]
-    #command: ["TJNXXX"]
-    container_name: slurmrestd
-    hostname: slurmrestd
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - var_log_slurm:/var/log/slurm
-      - slurm_jobdir:/data
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-    expose:
-      - "6820"
-    ports:
-      - "6820:6820"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
+      - flux-network
 
   c1:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
-    #command: ["TJNXXX"]
+    <<: *flux-node
     hostname: c1
     container_name: c1
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-      # Shim live-edit overlay: the new parallel bifurcation service plus its
-      # service-registry entry. Native svc_iqm_qpm is unchanged, so it needs
-      # no overlay. (Targeted mounts avoid shadowing image-built artifacts.)
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
 
   c2:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
+    <<: *flux-node
     hostname: c2
     container_name: c2
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-      # Shim live-edit overlay: the new parallel bifurcation service plus its
-      # service-registry entry. Native svc_iqm_qpm is unchanged, so it needs
-      # no overlay. (Targeted mounts avoid shadowing image-built artifacts.)
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
 
   c3:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
+    <<: *flux-node
     hostname: c3
     container_name: c3
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-      # Shim live-edit overlay: the new parallel bifurcation service plus its
-      # service-registry entry. Native svc_iqm_qpm is unchanged, so it needs
-      # no overlay. (Targeted mounts avoid shadowing image-built artifacts.)
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
 
   c4:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
+    <<: *flux-node
     hostname: c4
     container_name: c4
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-      # Shim live-edit overlay: the new parallel bifurcation service plus its
-      # service-registry entry. Native svc_iqm_qpm is unchanged, so it needs
-      # no overlay. (Targeted mounts avoid shadowing image-built artifacts.)
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
 
   c5:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
+    <<: *flux-node
     hostname: c5
     container_name: c5
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-      # Shim live-edit overlay: the new parallel bifurcation service plus its
-      # service-registry entry. Native svc_iqm_qpm is unchanged, so it needs
-      # no overlay. (Targeted mounts avoid shadowing image-built artifacts.)
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
 
   c6:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
+    <<: *flux-node
     hostname: c6
     container_name: c6
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-      # Shim live-edit overlay: the new parallel bifurcation service plus its
-      # service-registry entry. Native svc_iqm_qpm is unchanged, so it needs
-      # no overlay. (Targeted mounts avoid shadowing image-built artifacts.)
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
 
   c7:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
+    <<: *flux-node
     hostname: c7
     container_name: c7
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-      # Shim live-edit overlay: the new parallel bifurcation service plus its
-      # service-registry entry. Native svc_iqm_qpm is unchanged, so it needs
-      # no overlay. (Targeted mounts avoid shadowing image-built artifacts.)
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
 
   c8:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
+    <<: *flux-node
     hostname: c8
     container_name: c8
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-      # Shim live-edit overlay: the new parallel bifurcation service plus its
-      # service-registry entry. Native svc_iqm_qpm is unchanged, so it needs
-      # no overlay. (Targeted mounts avoid shadowing image-built artifacts.)
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
-
-  nwqsim-head:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
-    hostname: nwqsim-head
-    container_name: nwqsim-head
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
-
-  nwqsim-worker-1:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
-    hostname: nwqsim-worker-1
-    container_name: nwqsim-worker-1
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
-
-  nwqsim-worker-2:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
-    hostname: nwqsim-worker-2
-    container_name: nwqsim-worker-2
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
-
-  iqm-head:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
-    hostname: iqm-head
-    container_name: iqm-head
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
-
-  shim-head:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
-    hostname: shim-head
-    container_name: shim-head
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
-
-  fake-iqm-head:
-    <<: *slurmd-resources
-    image: ${IMAGE_NAME}:${IMAGE_TAG}
-    init: true
-    command: ["slurmd"]
-    hostname: fake-iqm-head
-    container_name: fake-iqm-head
-    volumes:
-      - root_ssh:/root/.ssh
-      - etc_munge:/etc/munge
-      - etc_slurm:/etc/slurm
-      - slurm_jobdir:/data
-      - var_log_slurm:/var/log/slurm
-      - ./shared-dir:/mnt:z
-      - ${QFW_CONTAINER_BASE}:/workspace/qfw-container-base:z
-      - ${QFW_CONTAINER_BASE}/home:/workspace/home:z
-    expose:
-      - "6818"
-    depends_on:
-      - "slurmctld"
-    networks:
-      - slurm-network
 
 volumes:
-  etc_munge:
-  etc_slurm:
+  flux_system:
+  flux_jobdir:
   root_ssh:
-  slurm_jobdir:
-  var_lib_mysql:
-  var_log_slurm:
 
 networks:
-  slurm-network:
+  flux-network:
     driver: bridge
